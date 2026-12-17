@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Generate pellet-stove.yaml (ESPHome) for the Piazzetta P158 T / MicroNova L023 board.
 
 pellet-stove.yaml contains about 100 near-identical entities (6 chrono programs with
@@ -39,6 +40,8 @@ def block(text, indent=0):
 # ---------------------------------------------------------------- header
 block(r'''
 # ESPHome Piazzetta P158 MicroNova
+# SPDX-License-Identifier: GPL-3.0-or-later
+#
 # Piazzetta P158 T pellet stove (MicroNova board L023_7, firmware FWAD00) on an ESP32
 # with the 3x PC817 optocoupler interface on the stove serial port (CN13).
 #

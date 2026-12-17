@@ -1,4 +1,6 @@
 # ESPHome Piazzetta P158 MicroNova
+# SPDX-License-Identifier: GPL-3.0-or-later
+#
 # Piazzetta P158 T pellet stove (MicroNova board L023_7, firmware FWAD00) on an ESP32
 # with the 3x PC817 optocoupler interface on the stove serial port (CN13).
 #

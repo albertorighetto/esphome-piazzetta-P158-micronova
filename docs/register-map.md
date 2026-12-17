@@ -100,3 +100,10 @@ Energy saving is not available with external thermostat STOP or natural mode (an
 The display language is kept by the control panel: changing it changes nothing in RAM or
 EEPROM. Display mode and display eco were not tested (probably the same). This model has no
 buzzer menu. Partial hours: address unknown until the next service reset.
+
+---
+
+Register names and the initial layout come from the MicroNova work of
+[Isno-Open/OpenXtraflame](https://github.com/Isno-Open/OpenXtraflame) (MIT) and
+[ridiculouslab](https://www.ridiculouslab.com/arguments/iot/stufa/micronova_en.php); the
+"Verified" columns say what was checked on the stove.

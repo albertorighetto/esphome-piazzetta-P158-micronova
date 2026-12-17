@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
 # READ-ONLY register scanner for MicroNova stove boards.
 # Flash it instead of pellet-stove.yaml to map the registers of an unknown board:
 # change one setting on the stove display at a time and compare the dumps in Home Assistant.
