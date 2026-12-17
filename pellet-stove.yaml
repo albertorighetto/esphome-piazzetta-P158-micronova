@@ -1,0 +1,2802 @@
+# ESPHome Piazzetta P158 MicroNova
+# Piazzetta P158 T pellet stove (MicroNova board L023_7, firmware FWAD00) on an ESP32
+# with the 3x PC817 optocoupler interface on the stove serial port (CN13).
+#
+# GENERATED FILE - edit tools/generate_config.py and run it again.
+#
+# Serial: single-wire MicroNova bus, 1200 baud 8N2.
+#   Read  : [code, addr]             -> reply [checksum, value]
+#   Write : [code|0x80, addr, value, checksum] -> reply [checksum, value]
+#   code 0x00 = RAM, 0x20 = EEPROM; checksum = (code + addr + value) & 0xFF
+#
+# Register map verified on a Piazzetta P158 T in December 2026 (see docs/register-map.md).
+# All writes go through a queue, are range-checked and are read back right after.
+# On/off is EXPERIMENTAL until tested with someone in front of the stove.
+
+substitutions:
+  name: pellet-stove
+  friendly_name: Pellet stove
+  # ESP32 pins (see README: wiring)
+  rx_pin: GPIO23
+  tx_pin: GPIO19
+  en_rx_pin: GPIO18
+  # Milliseconds between two polls of the live RAM values
+  fast_period_ms: "5000"
+  # Milliseconds of pause between two full EEPROM sweeps (settings, counters, chrono)
+  sweep_pause_ms: "30000"
+
+esphome:
+  name: ${name}
+  friendly_name: ${friendly_name}
+  min_version: 2026.4.0
+  name_add_mac_suffix: false
+
+esp32:
+  variant: esp32
+  framework:
+    type: esp-idf
+
+logger:
+  level: INFO
+
+api:
+  encryption:
+    key: !secret api_encryption_key
+
+ota:
+  - platform: esphome
+
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+  ap:
+    ssid: "${friendly_name} Fallback"
+    password: !secret fallback_ap_password
+
+captive_portal:
+
+time:
+  - platform: homeassistant
+    id: ha_time
+
+# EN_RX is HIGH while transmitting (disables the receive optocoupler: no echo)
+uart:
+  id: stove_uart
+  tx_pin: ${tx_pin}
+  rx_pin:
+    number: ${rx_pin}
+    mode:
+      input: true
+      pullup: true
+  baud_rate: 1200
+  data_bits: 8
+  stop_bits: 2
+  parity: NONE
+
+output:
+  - platform: gpio
+    id: en_rx
+    pin: ${en_rx_pin}
+
+globals:
+  # Alarm code -> text (codes seen on this stove; others shown in hex)
+  - id: alarm_name
+    type: std::function<std::string(uint8_t)>
+    initial_value: |-
+      [](uint8_t c) -> std::string {
+        if (c == 0x00) return "None";
+        if (c == 0x04) return "E9 ignition failed";
+        if (c == 0x08) return "E7 fumes below minimum (flame out)";
+        char b[12]; snprintf(b, sizeof(b), "Code 0x%02X", c); return std::string(b);
+      }
+  # Register caches (value + valid flag)
+  - id: ram
+    type: std::vector<uint8_t>
+    initial_value: 'std::vector<uint8_t>(256, 0)'
+  - id: ram_ok
+    type: std::vector<uint8_t>
+    initial_value: 'std::vector<uint8_t>(256, 0)'
+  - id: eep
+    type: std::vector<uint8_t>
+    initial_value: 'std::vector<uint8_t>(256, 0)'
+  - id: eep_ok
+    type: std::vector<uint8_t>
+    initial_value: 'std::vector<uint8_t>(256, 0)'
+  # Write queue: (code << 16) | (addr << 8) | value, code 0x80 = RAM, 0xA0 = EEPROM
+  - id: write_queue
+    type: std::vector<uint32_t>
+  # Priority read queue: (code << 8) | addr
+  - id: read_queue
+    type: std::vector<uint16_t>
+  - id: last_ok_ms
+    type: uint32_t
+    initial_value: '0'
+  - id: link_errors
+    type: uint32_t
+    initial_value: '0'
+  - id: force_sweep
+    type: bool
+    initial_value: 'false'
+  # Pending on/off command: 0 = none, 1 = on, 2 = off
+  - id: cmd_pending
+    type: int
+    initial_value: '0'
+  - id: cmd_ms
+    type: uint32_t
+    initial_value: '0'
+  - id: last_clock_sync_ms
+    type: uint32_t
+    initial_value: '0'
+
+script:
+  # Publish everything that comes from the fast RAM poll
+  - id: publish_ram
+    mode: queued
+    then:
+      - lambda: |-
+          auto &r = id(ram);
+          auto &ok = id(ram_ok);
+          auto val = [&](uint8_t a) -> float { return ok[a] ? (float) r[a] : NAN; };
+          auto rpm = [&](uint8_t a) -> float {
+            if (!ok[a]) return NAN;
+            return r[a] == 0 ? 0.0f : r[a] * 10.0f + 250.0f;
+          };
+
+          id(room_temperature).publish_state(val(0x01) * 0.5f);
+          id(fumes_temperature).publish_state(val(0x3E));
+          id(power_actual).publish_state(val(0x34));
+          id(auger_on_time).publish_state(val(0x0D) * 0.1f);
+          id(extractor_speed).publish_state(rpm(0x37));
+          id(extractor_target).publish_state(rpm(0x36));
+          id(room_fan_level).publish_state(val(0x0A));
+          id(phase_timer).publish_state(val(0x32));
+          id(command_register).publish_state(val(0xE8));
+
+          if (ok[0x21]) {
+            const uint8_t s = r[0x21];
+            static const char *const NAMES[] = {
+              "Off", "Check", "Ignition phase I", "Ignition phase II", "Running",
+              "Cleaning", "Shutdown", "Standby", "Alarm 8", "Alarm 9"};
+            id(stove_state_code).publish_state(s);
+            if (s < 10) {
+              id(stove_state).publish_state(NAMES[s]);
+            } else {
+              char buf[16];
+              snprintf(buf, sizeof(buf), "Unknown %u", s);
+              id(stove_state).publish_state(buf);
+            }
+            const bool on = (s >= 1 && s <= 5) || s == 7;
+            id(stove_switch).publish_state(on);
+            id(stove_running).publish_state(s == 4);
+
+            // On/off command follow-up
+            if (id(cmd_pending) != 0) {
+              const uint32_t age = millis() - id(cmd_ms);
+              if (id(cmd_pending) == 1 && s != 0) {
+                id(last_command).publish_state("Turn on: accepted");
+                id(cmd_pending) = 0;
+              } else if (id(cmd_pending) == 2 && (s == 6 || s == 0)) {
+                id(last_command).publish_state("Turn off: accepted");
+                id(cmd_pending) = 0;
+              } else if (age > 120000) {
+                id(last_command).publish_state(id(cmd_pending) == 1 ? "Turn on: no response from stove"
+                                                                     : "Turn off: no response from stove");
+                ESP_LOGW("stove", "On/off command not executed within 120 s");
+                id(cmd_pending) = 0;
+              }
+            }
+          }
+
+          if (ok[0x33]) {
+            const uint8_t al = r[0x33];
+            id(alarm_code).publish_state(al);
+            id(alarm_active).publish_state(al != 0);
+            id(alarm_text).publish_state(id(alarm_name)(al));
+          }
+          if (ok[0x20]) id(setpoint_reached).publish_state((r[0x20] & 0x08) != 0);
+
+          // Display text buffer (scrolling line), digits are stored as raw 0-9
+          std::string txt;
+          bool txt_ok = true;
+          for (uint8_t a = 0xDA; a <= 0xE7; a++) {
+            if (!ok[a]) { txt_ok = false; break; }
+            const uint8_t c = r[a];
+            if (c <= 9) txt += (char) ('0' + c);
+            else if (c >= 0x20 && c < 0x7F) txt += (char) c;
+            else txt += ' ';
+          }
+          if (txt_ok) {
+            while (!txt.empty() && txt.back() == ' ') txt.pop_back();
+            id(display_text).publish_state(txt);
+          }
+
+          // Debug register reader
+          {
+            const std::string bank = id(debug_bank).current_option();
+            const bool is_ram = bank == "RAM";
+            const uint8_t da = (uint8_t) id(debug_address).state;
+            auto &dv = is_ram ? id(ram) : id(eep);
+            auto &dk = is_ram ? id(ram_ok) : id(eep_ok);
+            id(debug_value).publish_state(dk[da] ? (float) dv[da] : NAN);
+          }
+  # Publish everything that comes from the EEPROM sweep
+  - id: publish_eep
+    mode: queued
+    then:
+      - lambda: |-
+          auto &e = id(eep);
+          auto &ok = id(eep_ok);
+          auto val = [&](uint8_t a) -> float { return ok[a] ? (float) e[a] : NAN; };
+          auto word = [&](uint8_t lsb) -> float {
+            return (ok[lsb] && ok[lsb + 1]) ? (float) (e[lsb + 1] * 256 + e[lsb]) : NAN;
+          };
+          auto tstr = [&](uint8_t v) -> std::string {
+            if (v >= 144) return "OFF";
+            char b[6];
+            snprintf(b, sizeof(b), "%02u:%02u", v / 6, (v % 6) * 10);
+            return b;
+          };
+
+          // Main settings
+          if (ok[0x7D]) id(setpoint).publish_state(e[0x7D]);
+          if (ok[0x7F]) id(power_set).publish_state(e[0x7F]);
+
+          // Energy saving, external thermostat, N.PEL
+          static const char *const ES_STOP[] = {"OFF", "+1", "+2", "+3"};
+          static const char *const ES_START[] = {"OFF", "-1", "-2", "-3"};
+          if (ok[0x90] && e[0x90] <= 3) id(energy_stop).publish_state(ES_STOP[e[0x90]]);
+          if (ok[0x91] && e[0x91] <= 3) id(energy_start).publish_state(ES_START[e[0x91]]);
+          if (ok[0x48]) id(ext_thermostat_mode).publish_state(e[0x48] ? "STOP" : "MODULATE");
+          if (ok[0x49]) id(ext_thermostat_contact).publish_state(e[0x49] ? "N-C" : "N-O");
+          if (ok[0x43]) id(npel_contact).publish_state(e[0x43] ? "N-C" : "N-O");
+
+          // Natural mode (night mode)
+          if (ok[0x25]) id(natural_mode).publish_state(e[0x25] ? "AUTO" : "MAN");
+          if (ok[0x28]) id(natural_manual_on).publish_state(e[0x28] != 0);
+          if (ok[0x26]) id(natural_start).publish_state(tstr(e[0x26]));
+          if (ok[0x27]) id(natural_stop).publish_state(tstr(e[0x27]));
+          if (ok[0x4D]) id(natural_active).publish_state(e[0x4D] != 0);
+
+          // Counters
+          id(hours_total).publish_state(word(0xEA));
+          id(ignitions).publish_state(word(0xEE));
+          id(hours_p1).publish_state(word(0xD0));
+          id(hours_p2).publish_state(word(0xD2));
+          id(hours_p3).publish_state(word(0xD4));
+          id(hours_p4).publish_state(word(0xD6));
+          if (ok[0xE0]) id(alarm_memory_1).publish_state(id(alarm_name)(e[0xE0]));
+          if (ok[0xE1]) id(alarm_memory_2).publish_state(id(alarm_name)(e[0xE1]));
+          if (ok[0xE2]) id(alarm_memory_3).publish_state(id(alarm_name)(e[0xE2]));
+          if (ok[0xE3]) id(alarm_memory_4).publish_state(id(alarm_name)(e[0xE3]));
+          if (ok[0xE4]) id(alarm_memory_5).publish_state(id(alarm_name)(e[0xE4]));
+
+          // Board identification (ASCII)
+          if (ok[0xC0] && ok[0xC1] && ok[0xC2] && ok[0xC3]) {
+            std::string b;
+            for (uint8_t a = 0xC0; a <= 0xC3; a++) b += (char) e[a];
+            id(board_code).publish_state(b);
+          }
+
+          // Factory parameters (read only)
+          id(par_auger_ignition).publish_state(val(0x03) * 0.1f);
+          id(par_auger_start).publish_state(val(0x04) * 0.1f);
+          id(par_auger_p1).publish_state(val(0x05) * 0.1f);
+          id(par_auger_p2).publish_state(val(0x06) * 0.1f);
+          id(par_auger_p3).publish_state(val(0x07) * 0.1f);
+          id(par_auger_p4).publish_state(val(0x08) * 0.1f);
+          id(par_extractor_ignition).publish_state(val(0x0F) * 10.0f + 250.0f);
+          id(par_extractor_start).publish_state(val(0x10) * 10.0f + 250.0f);
+          id(par_extractor_p1).publish_state(val(0x11) * 10.0f + 250.0f);
+          id(par_extractor_p2).publish_state(val(0x12) * 10.0f + 250.0f);
+          id(par_extractor_p3).publish_state(val(0x13) * 10.0f + 250.0f);
+          id(par_extractor_p4).publish_state(val(0x14) * 10.0f + 250.0f);
+          id(par_extractor_final).publish_state(val(0x39) * 10.0f + 250.0f);
+          id(par_extractor_cleaning).publish_state(val(0x3A) * 10.0f + 250.0f);
+          id(par_air_p1).publish_state(val(0x16));
+          id(par_air_p2).publish_state(val(0x17));
+          id(par_air_p3).publish_state(val(0x18));
+          id(par_air_p4).publish_state(val(0x19));
+          id(par_fumes_min).publish_state(val(0x0C) + 30.0f);
+          id(par_fumes_max).publish_state(val(0x0D) + 30.0f);
+          id(par_fumes_fan).publish_state(val(0x0E) + 30.0f);
+          id(par_fumes_hot).publish_state(val(0x1B) + 30.0f);
+          id(par_cleaning_interval).publish_state(val(0x02));
+          id(par_cleaning_duration).publish_state(val(0x0B));
+          id(par_ignition_timeout).publish_state(val(0x00));
+
+          // Stove clock (BCD: weekday 1 = Monday, hour, minute, day, month, year)
+          bool clk = true;
+          for (uint8_t a = 0xF8; a <= 0xFD; a++) clk &= ok[a] != 0;
+          if (clk) {
+            auto bcd = [&](uint8_t a) -> int { return (e[a] >> 4) * 10 + (e[a] & 0x0F); };
+            static const char *const WD[] = {"?", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"};
+            const int wd = bcd(0xF8);
+            char buf[32];
+            snprintf(buf, sizeof(buf), "%s %02d:%02d %02d/%02d/20%02d", (wd >= 1 && wd <= 7) ? WD[wd] : "?",
+                     bcd(0xF9), bcd(0xFA), bcd(0xFB), bcd(0xFC), bcd(0xFD));
+            id(stove_clock).publish_state(buf);
+
+            // Automatic clock sync: at most once per hour, when off by more than 2 minutes
+            auto now = id(ha_time).now();
+            if (id(clock_auto_sync).state && now.is_valid() &&
+                (id(last_clock_sync_ms) == 0 || millis() - id(last_clock_sync_ms) > 3600000)) {
+              const int stove_min = bcd(0xF9) * 60 + bcd(0xFA);
+              const int ha_min = now.hour * 60 + now.minute;
+              const bool same_day = bcd(0xFB) == now.day_of_month && bcd(0xFC) == now.month;
+              if (!same_day || abs(stove_min - ha_min) > 2) {
+                ESP_LOGI("stove", "Stove clock off (%s), syncing", buf);
+                id(sync_clock).execute();
+              }
+            }
+          }
+          // Chrono program 1 @ 0x50
+          if (ok[0x50]) id(crono1_enable).publish_state(e[0x50] != 0);
+          if (ok[0x51]) id(crono1_start).publish_state(tstr(e[0x51]));
+          if (ok[0x52]) id(crono1_stop).publish_state(tstr(e[0x52]));
+          if (ok[0x53]) id(crono1_temperature).publish_state(e[0x53]);
+          if (ok[0x54]) id(crono1_power).publish_state(e[0x54]);
+          if (ok[0x57]) {
+            id(crono1_mon).publish_state((e[0x57] >> 0) & 1);
+            id(crono1_tue).publish_state((e[0x57] >> 1) & 1);
+            id(crono1_wed).publish_state((e[0x57] >> 2) & 1);
+            id(crono1_thu).publish_state((e[0x57] >> 3) & 1);
+            id(crono1_fri).publish_state((e[0x57] >> 4) & 1);
+            id(crono1_sat).publish_state((e[0x57] >> 5) & 1);
+            id(crono1_sun).publish_state((e[0x57] >> 6) & 1);
+          }
+          // Chrono program 2 @ 0x58
+          if (ok[0x58]) id(crono2_enable).publish_state(e[0x58] != 0);
+          if (ok[0x59]) id(crono2_start).publish_state(tstr(e[0x59]));
+          if (ok[0x5A]) id(crono2_stop).publish_state(tstr(e[0x5A]));
+          if (ok[0x5B]) id(crono2_temperature).publish_state(e[0x5B]);
+          if (ok[0x5C]) id(crono2_power).publish_state(e[0x5C]);
+          if (ok[0x5F]) {
+            id(crono2_mon).publish_state((e[0x5F] >> 0) & 1);
+            id(crono2_tue).publish_state((e[0x5F] >> 1) & 1);
+            id(crono2_wed).publish_state((e[0x5F] >> 2) & 1);
+            id(crono2_thu).publish_state((e[0x5F] >> 3) & 1);
+            id(crono2_fri).publish_state((e[0x5F] >> 4) & 1);
+            id(crono2_sat).publish_state((e[0x5F] >> 5) & 1);
+            id(crono2_sun).publish_state((e[0x5F] >> 6) & 1);
+          }
+          // Chrono program 3 @ 0x60
+          if (ok[0x60]) id(crono3_enable).publish_state(e[0x60] != 0);
+          if (ok[0x61]) id(crono3_start).publish_state(tstr(e[0x61]));
+          if (ok[0x62]) id(crono3_stop).publish_state(tstr(e[0x62]));
+          if (ok[0x63]) id(crono3_temperature).publish_state(e[0x63]);
+          if (ok[0x64]) id(crono3_power).publish_state(e[0x64]);
+          if (ok[0x67]) {
+            id(crono3_mon).publish_state((e[0x67] >> 0) & 1);
+            id(crono3_tue).publish_state((e[0x67] >> 1) & 1);
+            id(crono3_wed).publish_state((e[0x67] >> 2) & 1);
+            id(crono3_thu).publish_state((e[0x67] >> 3) & 1);
+            id(crono3_fri).publish_state((e[0x67] >> 4) & 1);
+            id(crono3_sat).publish_state((e[0x67] >> 5) & 1);
+            id(crono3_sun).publish_state((e[0x67] >> 6) & 1);
+          }
+          // Chrono program 4 @ 0x68
+          if (ok[0x68]) id(crono4_enable).publish_state(e[0x68] != 0);
+          if (ok[0x69]) id(crono4_start).publish_state(tstr(e[0x69]));
+          if (ok[0x6A]) id(crono4_stop).publish_state(tstr(e[0x6A]));
+          if (ok[0x6B]) id(crono4_temperature).publish_state(e[0x6B]);
+          if (ok[0x6C]) id(crono4_power).publish_state(e[0x6C]);
+          if (ok[0x6F]) {
+            id(crono4_mon).publish_state((e[0x6F] >> 0) & 1);
+            id(crono4_tue).publish_state((e[0x6F] >> 1) & 1);
+            id(crono4_wed).publish_state((e[0x6F] >> 2) & 1);
+            id(crono4_thu).publish_state((e[0x6F] >> 3) & 1);
+            id(crono4_fri).publish_state((e[0x6F] >> 4) & 1);
+            id(crono4_sat).publish_state((e[0x6F] >> 5) & 1);
+            id(crono4_sun).publish_state((e[0x6F] >> 6) & 1);
+          }
+          // Chrono program 5 @ 0x70
+          if (ok[0x70]) id(crono5_enable).publish_state(e[0x70] != 0);
+          if (ok[0x71]) id(crono5_start).publish_state(tstr(e[0x71]));
+          if (ok[0x72]) id(crono5_stop).publish_state(tstr(e[0x72]));
+          if (ok[0x73]) id(crono5_temperature).publish_state(e[0x73]);
+          if (ok[0x74]) id(crono5_power).publish_state(e[0x74]);
+          if (ok[0x77]) {
+            id(crono5_mon).publish_state((e[0x77] >> 0) & 1);
+            id(crono5_tue).publish_state((e[0x77] >> 1) & 1);
+            id(crono5_wed).publish_state((e[0x77] >> 2) & 1);
+            id(crono5_thu).publish_state((e[0x77] >> 3) & 1);
+            id(crono5_fri).publish_state((e[0x77] >> 4) & 1);
+            id(crono5_sat).publish_state((e[0x77] >> 5) & 1);
+            id(crono5_sun).publish_state((e[0x77] >> 6) & 1);
+          }
+          // Chrono program 6 @ 0x96
+          if (ok[0x96]) id(crono6_enable).publish_state(e[0x96] != 0);
+          if (ok[0x97]) id(crono6_start).publish_state(tstr(e[0x97]));
+          if (ok[0x98]) id(crono6_stop).publish_state(tstr(e[0x98]));
+          if (ok[0x99]) id(crono6_temperature).publish_state(e[0x99]);
+          if (ok[0x9A]) id(crono6_power).publish_state(e[0x9A]);
+          if (ok[0x9D]) {
+            id(crono6_mon).publish_state((e[0x9D] >> 0) & 1);
+            id(crono6_tue).publish_state((e[0x9D] >> 1) & 1);
+            id(crono6_wed).publish_state((e[0x9D] >> 2) & 1);
+            id(crono6_thu).publish_state((e[0x9D] >> 3) & 1);
+            id(crono6_fri).publish_state((e[0x9D] >> 4) & 1);
+            id(crono6_sat).publish_state((e[0x9D] >> 5) & 1);
+            id(crono6_sun).publish_state((e[0x9D] >> 6) & 1);
+          }
+          // Debug register reader
+          {
+            const std::string bank = id(debug_bank).current_option();
+            const bool is_ram = bank == "RAM";
+            const uint8_t da = (uint8_t) id(debug_address).state;
+            auto &dv = is_ram ? id(ram) : id(eep);
+            auto &dk = is_ram ? id(ram_ok) : id(eep_ok);
+            id(debug_value).publish_state(dk[da] ? (float) dv[da] : NAN);
+          }
+  # Write the Home Assistant time to the stove clock (EEPROM 0xF8-0xFD, BCD)
+  - id: sync_clock
+    then:
+      - lambda: |-
+          auto now = id(ha_time).now();
+          if (!now.is_valid()) {
+            ESP_LOGW("stove", "Clock sync skipped: Home Assistant time not available");
+            return;
+          }
+          auto bcd = [](int v) -> uint32_t { return (uint32_t) (((v / 10) << 4) | (v % 10)); };
+          const int wd = (now.day_of_week + 5) % 7 + 1;  // ESPTime 1 = Sunday -> stove 1 = Monday
+          const int vals[6] = {wd, now.hour, now.minute, now.day_of_month, now.month, now.year % 100};
+          for (int i = 0; i < 6; i++) {
+            const uint8_t addr = 0xF8 + i;
+            const uint32_t v = bcd(vals[i]);
+            id(write_queue).push_back((0xA0u << 16) | ((uint32_t) addr << 8) | v);
+            id(eep)[addr] = (uint8_t) v;
+          }
+          id(last_clock_sync_ms) = millis();
+          id(last_command).publish_state("Clock sync queued");
+interval:
+  # MicroNova bus engine: one frame at a time, non-blocking.
+  # Priority: writes > read-backs > fast RAM poll (every fast_period_ms) > EEPROM sweep.
+  - interval: 10ms
+    then:
+      - lambda: |-
+          static const uint8_t FAST[] = {
+            0x01, 0x0A, 0x0D, 0x20, 0x21, 0x32, 0x33, 0x34, 0x36, 0x37, 0x3E, 0xE8,
+            0xDA, 0xDB, 0xDC, 0xDD, 0xDE, 0xDF, 0xE0, 0xE1, 0xE2, 0xE3, 0xE4, 0xE5, 0xE6, 0xE7};
+          static const size_t N_FAST = sizeof(FAST);
+          static const uint32_t REPLY_TIMEOUT_MS = 150;
+          static const uint32_t FRAME_GAP_MS = 30;
+          static const uint32_t FAST_PERIOD_MS = ${fast_period_ms};
+          static const uint32_t SWEEP_PAUSE_MS = ${sweep_pause_ms};
+
+          static bool waiting = false, retry = false, is_write = false;
+          static int source = 0;  // 0 = poll, 1 = read-back / priority read, 2 = write
+          static uint8_t code = 0, addr = 0, value = 0, tries = 0;
+          static uint32_t sent_ms = 0, next_send_ms = 0, fast_start_ms = 0, sweep_next_ms = 0;
+          static size_t fast_i = N_FAST;
+          static int sweep_i = 256;
+          static bool fast_published = true, sweep_published = true;
+
+          const uint32_t now = millis();
+
+          // 1) Reply handling
+          if (waiting) {
+            bool done = false;
+            if (id(stove_uart).available() >= 2) {
+              uint8_t cks, val;
+              id(stove_uart).read_byte(&cks);
+              id(stove_uart).read_byte(&val);
+              if (is_write) {
+                done = true;
+                const uint8_t rcode = code & 0x7F;  // 0x80 -> 0x00, 0xA0 -> 0x20
+                id(read_queue).push_back(((uint16_t) rcode << 8) | addr);
+              } else if ((uint8_t) (code + addr + val) == cks) {
+                done = true;
+                if (code == 0x00) { id(ram)[addr] = val; id(ram_ok)[addr] = 1; }
+                else { id(eep)[addr] = val; id(eep_ok)[addr] = 1; }
+                if (source == 1) {
+                  if (code == 0x00) id(publish_ram).execute();
+                  else id(publish_eep).execute();
+                }
+              } else {
+                id(link_errors)++;
+                ESP_LOGD("stove", "Bad checksum %02X:%02X (cks %02X val %02X)", code, addr, cks, val);
+              }
+              if (done) id(last_ok_ms) = now;
+            } else if (now - sent_ms > REPLY_TIMEOUT_MS) {
+              id(link_errors)++;
+            } else {
+              return;  // still waiting
+            }
+            waiting = false;
+            next_send_ms = now + FRAME_GAP_MS;
+            if (!done && tries < 2) {
+              retry = true;
+            } else {
+              retry = false;
+              if (!done && is_write) ESP_LOGW("stove", "Write %02X:%02X=%02X not acknowledged", code, addr, value);
+              if (!done && is_write) id(read_queue).push_back(((uint16_t) (code & 0x7F) << 8) | addr);
+            }
+            return;
+          }
+
+          // 2) Publish completed cycles
+          if (fast_i >= N_FAST && !fast_published) { fast_published = true; id(publish_ram).execute(); }
+          if (sweep_i >= 256 && !sweep_published) {
+            sweep_published = true;
+            sweep_next_ms = now + SWEEP_PAUSE_MS;
+            id(publish_eep).execute();
+          }
+          if (id(force_sweep)) { id(force_sweep) = false; sweep_next_ms = now; }
+
+          if ((int32_t) (now - next_send_ms) < 0) return;
+
+          // 3) Pick the next frame
+          if (retry) {
+            tries++;
+          } else {
+            tries = 0;
+            if (!id(write_queue).empty()) {
+              const uint32_t w = id(write_queue).front();
+              id(write_queue).erase(id(write_queue).begin());
+              code = (w >> 16) & 0xFF; addr = (w >> 8) & 0xFF; value = w & 0xFF;
+              is_write = true; source = 2;
+            } else if (!id(read_queue).empty()) {
+              const uint16_t q = id(read_queue).front();
+              id(read_queue).erase(id(read_queue).begin());
+              code = q >> 8; addr = q & 0xFF; is_write = false; source = 1;
+            } else if (fast_i < N_FAST) {
+              code = 0x00; addr = FAST[fast_i++]; is_write = false; source = 0;
+            } else if (now - fast_start_ms >= FAST_PERIOD_MS) {
+              fast_start_ms = now; fast_i = 0; fast_published = false;
+              code = 0x00; addr = FAST[fast_i++]; is_write = false; source = 0;
+            } else if (sweep_i < 256) {
+              code = 0x20; addr = (uint8_t) sweep_i++; is_write = false; source = 0;
+            } else if ((int32_t) (now - sweep_next_ms) >= 0) {
+              sweep_i = 0; sweep_published = false;
+              code = 0x20; addr = (uint8_t) sweep_i++; is_write = false; source = 0;
+            } else {
+              return;  // idle
+            }
+          }
+          retry = false;
+
+          // 4) Send
+          uint8_t frame[4];
+          size_t len;
+          if (is_write) {
+            frame[0] = code; frame[1] = addr; frame[2] = value;
+            frame[3] = (uint8_t) (code + addr + value);
+            len = 4;
+            ESP_LOGI("stove", "Write %02X:%02X = %02X", code, addr, value);
+          } else {
+            frame[0] = code; frame[1] = addr;
+            len = 2;
+          }
+          uint8_t b;
+          while (id(stove_uart).available()) id(stove_uart).read_byte(&b);
+          id(en_rx).turn_on();
+          id(stove_uart).write_array(frame, len);
+          id(stove_uart).flush();
+          id(en_rx).turn_off();
+          sent_ms = millis();
+          waiting = true;
+
+  # Link health
+  - interval: 10s
+    then:
+      - lambda: |-
+          id(link_errors_sensor).publish_state(id(link_errors));
+          id(stove_link).publish_state(id(last_ok_ms) != 0 && millis() - id(last_ok_ms) < 30000);
+
+sensor:
+  - platform: template
+    id: room_temperature
+    name: "Room temperature"
+    unit_of_measurement: "°C"
+    device_class: temperature
+    state_class: measurement
+    accuracy_decimals: 1
+    update_interval: never
+  - platform: template
+    id: fumes_temperature
+    name: "Fumes temperature"
+    unit_of_measurement: "°C"
+    device_class: temperature
+    state_class: measurement
+    accuracy_decimals: 0
+    update_interval: never
+  - platform: template
+    id: power_actual
+    name: "Actual power"
+    state_class: measurement
+    accuracy_decimals: 0
+    icon: "mdi:fire"
+    update_interval: never
+  - platform: template
+    id: auger_on_time
+    name: "Auger on time"
+    unit_of_measurement: "s"
+    device_class: duration
+    state_class: measurement
+    accuracy_decimals: 1
+    icon: "mdi:screw-lag"
+    update_interval: never
+  - platform: template
+    id: extractor_speed
+    name: "Fumes extractor speed"
+    unit_of_measurement: "rpm"
+    state_class: measurement
+    accuracy_decimals: 0
+    icon: "mdi:fan"
+    update_interval: never
+  - platform: template
+    id: extractor_target
+    name: "Fumes extractor target"
+    unit_of_measurement: "rpm"
+    state_class: measurement
+    accuracy_decimals: 0
+    icon: "mdi:fan"
+    entity_category: diagnostic
+    update_interval: never
+  - platform: template
+    id: room_fan_level
+    name: "Room fan level"
+    state_class: measurement
+    accuracy_decimals: 0
+    icon: "mdi:fan"
+    update_interval: never
+  - platform: template
+    id: phase_timer
+    name: "Phase timer"
+    unit_of_measurement: "min"
+    device_class: duration
+    state_class: measurement
+    accuracy_decimals: 0
+    icon: "mdi:timer-sand"
+    update_interval: never
+  - platform: template
+    id: stove_state_code
+    name: "State code"
+    accuracy_decimals: 0
+    icon: "mdi:numeric"
+    entity_category: diagnostic
+    update_interval: never
+  - platform: template
+    id: alarm_code
+    name: "Alarm code"
+    accuracy_decimals: 0
+    icon: "mdi:alert"
+    entity_category: diagnostic
+    update_interval: never
+  - platform: template
+    id: command_register
+    name: "Command register E8"
+    accuracy_decimals: 0
+    icon: "mdi:numeric"
+    entity_category: diagnostic
+    disabled_by_default: true
+    update_interval: never
+  - platform: template
+    id: hours_total
+    name: "Working hours total"
+    unit_of_measurement: "h"
+    device_class: duration
+    state_class: total_increasing
+    accuracy_decimals: 0
+    icon: "mdi:counter"
+    update_interval: never
+  - platform: template
+    id: ignitions
+    name: "Ignitions"
+    state_class: total_increasing
+    accuracy_decimals: 0
+    icon: "mdi:counter"
+    update_interval: never
+  - platform: template
+    id: hours_p1
+    name: "Working hours P1"
+    unit_of_measurement: "h"
+    device_class: duration
+    state_class: total_increasing
+    accuracy_decimals: 0
+    icon: "mdi:counter"
+    entity_category: diagnostic
+    update_interval: never
+  - platform: template
+    id: hours_p2
+    name: "Working hours P2"
+    unit_of_measurement: "h"
+    device_class: duration
+    state_class: total_increasing
+    accuracy_decimals: 0
+    icon: "mdi:counter"
+    entity_category: diagnostic
+    update_interval: never
+  - platform: template
+    id: hours_p3
+    name: "Working hours P3"
+    unit_of_measurement: "h"
+    device_class: duration
+    state_class: total_increasing
+    accuracy_decimals: 0
+    icon: "mdi:counter"
+    entity_category: diagnostic
+    update_interval: never
+  - platform: template
+    id: hours_p4
+    name: "Working hours P4"
+    unit_of_measurement: "h"
+    device_class: duration
+    state_class: total_increasing
+    accuracy_decimals: 0
+    icon: "mdi:counter"
+    entity_category: diagnostic
+    update_interval: never
+  - platform: template
+    id: par_auger_ignition
+    name: "Param auger ignition"
+    unit_of_measurement: "s"
+    accuracy_decimals: 1
+    icon: "mdi:cog-outline"
+    entity_category: diagnostic
+    update_interval: never
+  - platform: template
+    id: par_auger_start
+    name: "Param auger start"
+    unit_of_measurement: "s"
+    accuracy_decimals: 1
+    icon: "mdi:cog-outline"
+    entity_category: diagnostic
+    update_interval: never
+  - platform: template
+    id: par_auger_p1
+    name: "Param auger P1"
+    unit_of_measurement: "s"
+    accuracy_decimals: 1
+    icon: "mdi:cog-outline"
+    entity_category: diagnostic
+    update_interval: never
+  - platform: template
+    id: par_auger_p2
+    name: "Param auger P2"
+    unit_of_measurement: "s"
+    accuracy_decimals: 1
+    icon: "mdi:cog-outline"
+    entity_category: diagnostic
+    update_interval: never
+  - platform: template
+    id: par_auger_p3
+    name: "Param auger P3"
+    unit_of_measurement: "s"
+    accuracy_decimals: 1
+    icon: "mdi:cog-outline"
+    entity_category: diagnostic
+    update_interval: never
+  - platform: template
+    id: par_auger_p4
+    name: "Param auger P4"
+    unit_of_measurement: "s"
+    accuracy_decimals: 1
+    icon: "mdi:cog-outline"
+    entity_category: diagnostic
+    update_interval: never
+  - platform: template
+    id: par_extractor_ignition
+    name: "Param extractor ignition"
+    unit_of_measurement: "rpm"
+    accuracy_decimals: 0
+    icon: "mdi:cog-outline"
+    entity_category: diagnostic
+    update_interval: never
+  - platform: template
+    id: par_extractor_start
+    name: "Param extractor start"
+    unit_of_measurement: "rpm"
+    accuracy_decimals: 0
+    icon: "mdi:cog-outline"
+    entity_category: diagnostic
+    update_interval: never
+  - platform: template
+    id: par_extractor_p1
+    name: "Param extractor P1"
+    unit_of_measurement: "rpm"
+    accuracy_decimals: 0
+    icon: "mdi:cog-outline"
+    entity_category: diagnostic
+    update_interval: never
+  - platform: template
+    id: par_extractor_p2
+    name: "Param extractor P2"
+    unit_of_measurement: "rpm"
+    accuracy_decimals: 0
+    icon: "mdi:cog-outline"
+    entity_category: diagnostic
+    update_interval: never
+  - platform: template
+    id: par_extractor_p3
+    name: "Param extractor P3"
+    unit_of_measurement: "rpm"
+    accuracy_decimals: 0
+    icon: "mdi:cog-outline"
+    entity_category: diagnostic
+    update_interval: never
+  - platform: template
+    id: par_extractor_p4
+    name: "Param extractor P4"
+    unit_of_measurement: "rpm"
+    accuracy_decimals: 0
+    icon: "mdi:cog-outline"
+    entity_category: diagnostic
+    update_interval: never
+  - platform: template
+    id: par_extractor_final
+    name: "Param extractor final"
+    unit_of_measurement: "rpm"
+    accuracy_decimals: 0
+    icon: "mdi:cog-outline"
+    entity_category: diagnostic
+    update_interval: never
+  - platform: template
+    id: par_extractor_cleaning
+    name: "Param extractor cleaning"
+    unit_of_measurement: "rpm"
+    accuracy_decimals: 0
+    icon: "mdi:cog-outline"
+    entity_category: diagnostic
+    update_interval: never
+  - platform: template
+    id: par_air_p1
+    name: "Param room fan P1"
+    accuracy_decimals: 0
+    icon: "mdi:cog-outline"
+    entity_category: diagnostic
+    update_interval: never
+  - platform: template
+    id: par_air_p2
+    name: "Param room fan P2"
+    accuracy_decimals: 0
+    icon: "mdi:cog-outline"
+    entity_category: diagnostic
+    update_interval: never
+  - platform: template
+    id: par_air_p3
+    name: "Param room fan P3"
+    accuracy_decimals: 0
+    icon: "mdi:cog-outline"
+    entity_category: diagnostic
+    update_interval: never
+  - platform: template
+    id: par_air_p4
+    name: "Param room fan P4"
+    accuracy_decimals: 0
+    icon: "mdi:cog-outline"
+    entity_category: diagnostic
+    update_interval: never
+  - platform: template
+    id: par_fumes_min
+    name: "Param fumes minimum"
+    unit_of_measurement: "°C"
+    accuracy_decimals: 0
+    icon: "mdi:cog-outline"
+    entity_category: diagnostic
+    update_interval: never
+  - platform: template
+    id: par_fumes_max
+    name: "Param fumes maximum"
+    unit_of_measurement: "°C"
+    accuracy_decimals: 0
+    icon: "mdi:cog-outline"
+    entity_category: diagnostic
+    update_interval: never
+  - platform: template
+    id: par_fumes_fan
+    name: "Param fumes room fan threshold"
+    unit_of_measurement: "°C"
+    accuracy_decimals: 0
+    icon: "mdi:cog-outline"
+    entity_category: diagnostic
+    update_interval: never
+  - platform: template
+    id: par_fumes_hot
+    name: "Param fumes hot threshold"
+    unit_of_measurement: "°C"
+    accuracy_decimals: 0
+    icon: "mdi:cog-outline"
+    entity_category: diagnostic
+    update_interval: never
+  - platform: template
+    id: par_cleaning_interval
+    name: "Param cleaning interval"
+    unit_of_measurement: "min"
+    accuracy_decimals: 0
+    icon: "mdi:cog-outline"
+    entity_category: diagnostic
+    update_interval: never
+  - platform: template
+    id: par_cleaning_duration
+    name: "Param cleaning duration"
+    unit_of_measurement: "s"
+    accuracy_decimals: 0
+    icon: "mdi:cog-outline"
+    entity_category: diagnostic
+    update_interval: never
+  - platform: template
+    id: par_ignition_timeout
+    name: "Param ignition timeout"
+    unit_of_measurement: "min"
+    accuracy_decimals: 0
+    icon: "mdi:cog-outline"
+    entity_category: diagnostic
+    update_interval: never
+  - platform: template
+    id: link_errors_sensor
+    name: "Link errors"
+    state_class: total_increasing
+    accuracy_decimals: 0
+    icon: "mdi:alert-circle-outline"
+    entity_category: diagnostic
+    update_interval: never
+  - platform: template
+    id: debug_value
+    name: "Debug register value"
+    accuracy_decimals: 0
+    icon: "mdi:bug"
+    entity_category: diagnostic
+    disabled_by_default: true
+    update_interval: never
+
+binary_sensor:
+  - platform: template
+    id: stove_running
+    name: "Running"
+    device_class: running
+  - platform: template
+    id: alarm_active
+    name: "Alarm"
+    device_class: problem
+  - platform: template
+    id: setpoint_reached
+    name: "Setpoint reached"
+  - platform: template
+    id: natural_active
+    name: "Natural mode active"
+  - platform: template
+    id: stove_link
+    name: "Stove link"
+    device_class: connectivity
+    entity_category: diagnostic
+
+text_sensor:
+  - platform: template
+    id: stove_state
+    name: "State"
+    icon: "mdi:fireplace"
+    update_interval: never
+  - platform: template
+    id: alarm_text
+    name: "Alarm text"
+    icon: "mdi:alert"
+    update_interval: never
+  - platform: template
+    id: display_text
+    name: "Display text"
+    icon: "mdi:message-text-outline"
+    update_interval: never
+  - platform: template
+    id: stove_clock
+    name: "Stove clock"
+    icon: "mdi:clock-outline"
+    entity_category: diagnostic
+    update_interval: never
+  - platform: template
+    id: last_command
+    name: "Last command"
+    icon: "mdi:console"
+    entity_category: diagnostic
+    update_interval: never
+  - platform: template
+    id: npel_contact
+    name: "N.PEL contact"
+    icon: "mdi:electric-switch"
+    entity_category: diagnostic
+    update_interval: never
+  - platform: template
+    id: board_code
+    name: "Board code"
+    icon: "mdi:chip"
+    entity_category: diagnostic
+    update_interval: never
+  - platform: template
+    id: alarm_memory_1
+    name: "Alarm memory 1"
+    icon: "mdi:history"
+    entity_category: diagnostic
+    update_interval: never
+  - platform: template
+    id: alarm_memory_2
+    name: "Alarm memory 2"
+    icon: "mdi:history"
+    entity_category: diagnostic
+    update_interval: never
+  - platform: template
+    id: alarm_memory_3
+    name: "Alarm memory 3"
+    icon: "mdi:history"
+    entity_category: diagnostic
+    update_interval: never
+  - platform: template
+    id: alarm_memory_4
+    name: "Alarm memory 4"
+    icon: "mdi:history"
+    entity_category: diagnostic
+    update_interval: never
+  - platform: template
+    id: alarm_memory_5
+    name: "Alarm memory 5"
+    icon: "mdi:history"
+    entity_category: diagnostic
+    update_interval: never
+
+number:
+  - platform: template
+    id: setpoint
+    name: "Setpoint"
+    min_value: 7
+    max_value: 30
+    step: 1
+    mode: box
+    unit_of_measurement: "°C"
+    icon: "mdi:thermostat"
+    optimistic: false
+    set_action:
+      - lambda: |-
+          if (!id(eep_ok)[125]) { ESP_LOGW("stove", "0x7D not read yet, write refused"); id(publish_eep).execute(); return; }
+          const int v = (int) lroundf(x);
+          if (v < 7 || v > 30) return;
+          id(write_queue).push_back((0xA0u << 16) | ((uint32_t) (0x7D) << 8) | (uint32_t) (v));
+          id(eep)[0x7D] = (uint8_t) (v);
+          id(publish_eep).execute();
+  - platform: template
+    id: power_set
+    name: "Power"
+    min_value: 1
+    max_value: 4
+    step: 1
+    mode: box
+    icon: "mdi:fire"
+    optimistic: false
+    set_action:
+      - lambda: |-
+          if (!id(eep_ok)[127]) { ESP_LOGW("stove", "0x7F not read yet, write refused"); id(publish_eep).execute(); return; }
+          const int v = (int) lroundf(x);
+          if (v < 1 || v > 4) return;
+          id(write_queue).push_back((0xA0u << 16) | ((uint32_t) (0x7F) << 8) | (uint32_t) (v));
+          id(eep)[0x7F] = (uint8_t) (v);
+          id(publish_eep).execute();
+  - platform: template
+    id: crono1_temperature
+    name: "Chrono 1 temperature"
+    min_value: 7
+    max_value: 30
+    step: 1
+    mode: box
+    unit_of_measurement: "°C"
+    icon: "mdi:thermostat"
+    entity_category: config
+    optimistic: false
+    set_action:
+      - lambda: |-
+          if (!id(eep_ok)[83]) { ESP_LOGW("stove", "0x53 not read yet, write refused"); id(publish_eep).execute(); return; }
+          const int v = (int) lroundf(x);
+          if (v < 7 || v > 30) return;
+          id(write_queue).push_back((0xA0u << 16) | ((uint32_t) (0x53) << 8) | (uint32_t) (v));
+          id(eep)[0x53] = (uint8_t) (v);
+          id(publish_eep).execute();
+  - platform: template
+    id: crono1_power
+    name: "Chrono 1 power"
+    min_value: 1
+    max_value: 4
+    step: 1
+    mode: box
+    icon: "mdi:fire"
+    entity_category: config
+    optimistic: false
+    set_action:
+      - lambda: |-
+          if (!id(eep_ok)[84]) { ESP_LOGW("stove", "0x54 not read yet, write refused"); id(publish_eep).execute(); return; }
+          const int v = (int) lroundf(x);
+          if (v < 1 || v > 4) return;
+          id(write_queue).push_back((0xA0u << 16) | ((uint32_t) (0x54) << 8) | (uint32_t) (v));
+          id(eep)[0x54] = (uint8_t) (v);
+          id(publish_eep).execute();
+  - platform: template
+    id: crono2_temperature
+    name: "Chrono 2 temperature"
+    min_value: 7
+    max_value: 30
+    step: 1
+    mode: box
+    unit_of_measurement: "°C"
+    icon: "mdi:thermostat"
+    entity_category: config
+    optimistic: false
+    set_action:
+      - lambda: |-
+          if (!id(eep_ok)[91]) { ESP_LOGW("stove", "0x5B not read yet, write refused"); id(publish_eep).execute(); return; }
+          const int v = (int) lroundf(x);
+          if (v < 7 || v > 30) return;
+          id(write_queue).push_back((0xA0u << 16) | ((uint32_t) (0x5B) << 8) | (uint32_t) (v));
+          id(eep)[0x5B] = (uint8_t) (v);
+          id(publish_eep).execute();
+  - platform: template
+    id: crono2_power
+    name: "Chrono 2 power"
+    min_value: 1
+    max_value: 4
+    step: 1
+    mode: box
+    icon: "mdi:fire"
+    entity_category: config
+    optimistic: false
+    set_action:
+      - lambda: |-
+          if (!id(eep_ok)[92]) { ESP_LOGW("stove", "0x5C not read yet, write refused"); id(publish_eep).execute(); return; }
+          const int v = (int) lroundf(x);
+          if (v < 1 || v > 4) return;
+          id(write_queue).push_back((0xA0u << 16) | ((uint32_t) (0x5C) << 8) | (uint32_t) (v));
+          id(eep)[0x5C] = (uint8_t) (v);
+          id(publish_eep).execute();
+  - platform: template
+    id: crono3_temperature
+    name: "Chrono 3 temperature"
+    min_value: 7
+    max_value: 30
+    step: 1
+    mode: box
+    unit_of_measurement: "°C"
+    icon: "mdi:thermostat"
+    entity_category: config
+    optimistic: false
+    set_action:
+      - lambda: |-
+          if (!id(eep_ok)[99]) { ESP_LOGW("stove", "0x63 not read yet, write refused"); id(publish_eep).execute(); return; }
+          const int v = (int) lroundf(x);
+          if (v < 7 || v > 30) return;
+          id(write_queue).push_back((0xA0u << 16) | ((uint32_t) (0x63) << 8) | (uint32_t) (v));
+          id(eep)[0x63] = (uint8_t) (v);
+          id(publish_eep).execute();
+  - platform: template
+    id: crono3_power
+    name: "Chrono 3 power"
+    min_value: 1
+    max_value: 4
+    step: 1
+    mode: box
+    icon: "mdi:fire"
+    entity_category: config
+    optimistic: false
+    set_action:
+      - lambda: |-
+          if (!id(eep_ok)[100]) { ESP_LOGW("stove", "0x64 not read yet, write refused"); id(publish_eep).execute(); return; }
+          const int v = (int) lroundf(x);
+          if (v < 1 || v > 4) return;
+          id(write_queue).push_back((0xA0u << 16) | ((uint32_t) (0x64) << 8) | (uint32_t) (v));
+          id(eep)[0x64] = (uint8_t) (v);
+          id(publish_eep).execute();
+  - platform: template
+    id: crono4_temperature
+    name: "Chrono 4 temperature"
+    min_value: 7
+    max_value: 30
+    step: 1
+    mode: box
+    unit_of_measurement: "°C"
+    icon: "mdi:thermostat"
+    entity_category: config
+    optimistic: false
+    set_action:
+      - lambda: |-
+          if (!id(eep_ok)[107]) { ESP_LOGW("stove", "0x6B not read yet, write refused"); id(publish_eep).execute(); return; }
+          const int v = (int) lroundf(x);
+          if (v < 7 || v > 30) return;
+          id(write_queue).push_back((0xA0u << 16) | ((uint32_t) (0x6B) << 8) | (uint32_t) (v));
+          id(eep)[0x6B] = (uint8_t) (v);
+          id(publish_eep).execute();
+  - platform: template
+    id: crono4_power
+    name: "Chrono 4 power"
+    min_value: 1
+    max_value: 4
+    step: 1
+    mode: box
+    icon: "mdi:fire"
+    entity_category: config
+    optimistic: false
+    set_action:
+      - lambda: |-
+          if (!id(eep_ok)[108]) { ESP_LOGW("stove", "0x6C not read yet, write refused"); id(publish_eep).execute(); return; }
+          const int v = (int) lroundf(x);
+          if (v < 1 || v > 4) return;
+          id(write_queue).push_back((0xA0u << 16) | ((uint32_t) (0x6C) << 8) | (uint32_t) (v));
+          id(eep)[0x6C] = (uint8_t) (v);
+          id(publish_eep).execute();
+  - platform: template
+    id: crono5_temperature
+    name: "Chrono 5 temperature"
+    min_value: 7
+    max_value: 30
+    step: 1
+    mode: box
+    unit_of_measurement: "°C"
+    icon: "mdi:thermostat"
+    entity_category: config
+    optimistic: false
+    set_action:
+      - lambda: |-
+          if (!id(eep_ok)[115]) { ESP_LOGW("stove", "0x73 not read yet, write refused"); id(publish_eep).execute(); return; }
+          const int v = (int) lroundf(x);
+          if (v < 7 || v > 30) return;
+          id(write_queue).push_back((0xA0u << 16) | ((uint32_t) (0x73) << 8) | (uint32_t) (v));
+          id(eep)[0x73] = (uint8_t) (v);
+          id(publish_eep).execute();
+  - platform: template
+    id: crono5_power
+    name: "Chrono 5 power"
+    min_value: 1
+    max_value: 4
+    step: 1
+    mode: box
+    icon: "mdi:fire"
+    entity_category: config
+    optimistic: false
+    set_action:
+      - lambda: |-
+          if (!id(eep_ok)[116]) { ESP_LOGW("stove", "0x74 not read yet, write refused"); id(publish_eep).execute(); return; }
+          const int v = (int) lroundf(x);
+          if (v < 1 || v > 4) return;
+          id(write_queue).push_back((0xA0u << 16) | ((uint32_t) (0x74) << 8) | (uint32_t) (v));
+          id(eep)[0x74] = (uint8_t) (v);
+          id(publish_eep).execute();
+  - platform: template
+    id: crono6_temperature
+    name: "Chrono 6 temperature"
+    min_value: 7
+    max_value: 30
+    step: 1
+    mode: box
+    unit_of_measurement: "°C"
+    icon: "mdi:thermostat"
+    entity_category: config
+    optimistic: false
+    set_action:
+      - lambda: |-
+          if (!id(eep_ok)[153]) { ESP_LOGW("stove", "0x99 not read yet, write refused"); id(publish_eep).execute(); return; }
+          const int v = (int) lroundf(x);
+          if (v < 7 || v > 30) return;
+          id(write_queue).push_back((0xA0u << 16) | ((uint32_t) (0x99) << 8) | (uint32_t) (v));
+          id(eep)[0x99] = (uint8_t) (v);
+          id(publish_eep).execute();
+  - platform: template
+    id: crono6_power
+    name: "Chrono 6 power"
+    min_value: 1
+    max_value: 4
+    step: 1
+    mode: box
+    icon: "mdi:fire"
+    entity_category: config
+    optimistic: false
+    set_action:
+      - lambda: |-
+          if (!id(eep_ok)[154]) { ESP_LOGW("stove", "0x9A not read yet, write refused"); id(publish_eep).execute(); return; }
+          const int v = (int) lroundf(x);
+          if (v < 1 || v > 4) return;
+          id(write_queue).push_back((0xA0u << 16) | ((uint32_t) (0x9A) << 8) | (uint32_t) (v));
+          id(eep)[0x9A] = (uint8_t) (v);
+          id(publish_eep).execute();
+  - platform: template
+    id: debug_address
+    name: "Debug register address"
+    min_value: 0
+    max_value: 255
+    step: 1
+    mode: box
+    entity_category: diagnostic
+    disabled_by_default: true
+    optimistic: true
+    restore_value: true
+    initial_value: 0
+    on_value:
+      - lambda: |-
+          const std::string bank = id(debug_bank).current_option();
+          const bool is_ram = bank == "RAM";
+          id(read_queue).push_back(((uint16_t) (is_ram ? 0x00 : 0x20) << 8) | (uint8_t) x);
+
+select:
+  - platform: template
+    id: crono1_start
+    name: "Chrono 1 start"
+    icon: "mdi:clock-start"
+    entity_category: config
+    optimistic: false
+    options: ["OFF", "00:00", "00:10", "00:20", "00:30", "00:40", "00:50", "01:00", "01:10", "01:20", "01:30", "01:40", "01:50", "02:00", "02:10", "02:20", "02:30", "02:40", "02:50", "03:00", "03:10", "03:20", "03:30", "03:40", "03:50", "04:00", "04:10", "04:20", "04:30", "04:40", "04:50", "05:00", "05:10", "05:20", "05:30", "05:40", "05:50", "06:00", "06:10", "06:20", "06:30", "06:40", "06:50", "07:00", "07:10", "07:20", "07:30", "07:40", "07:50", "08:00", "08:10", "08:20", "08:30", "08:40", "08:50", "09:00", "09:10", "09:20", "09:30", "09:40", "09:50", "10:00", "10:10", "10:20", "10:30", "10:40", "10:50", "11:00", "11:10", "11:20", "11:30", "11:40", "11:50", "12:00", "12:10", "12:20", "12:30", "12:40", "12:50", "13:00", "13:10", "13:20", "13:30", "13:40", "13:50", "14:00", "14:10", "14:20", "14:30", "14:40", "14:50", "15:00", "15:10", "15:20", "15:30", "15:40", "15:50", "16:00", "16:10", "16:20", "16:30", "16:40", "16:50", "17:00", "17:10", "17:20", "17:30", "17:40", "17:50", "18:00", "18:10", "18:20", "18:30", "18:40", "18:50", "19:00", "19:10", "19:20", "19:30", "19:40", "19:50", "20:00", "20:10", "20:20", "20:30", "20:40", "20:50", "21:00", "21:10", "21:20", "21:30", "21:40", "21:50", "22:00", "22:10", "22:20", "22:30", "22:40", "22:50", "23:00", "23:10", "23:20", "23:30", "23:40", "23:50"]
+    set_action:
+      - lambda: |-
+          if (!id(eep_ok)[81]) { ESP_LOGW("stove", "0x51 not read yet, write refused"); id(publish_eep).execute(); return; }
+          const std::string s = x;
+          int v = 144;
+          if (s != "OFF") v = atoi(s.substr(0, 2).c_str()) * 6 + atoi(s.substr(3, 2).c_str()) / 10;
+          if (v < 0 || v > 144) return;
+          id(write_queue).push_back((0xA0u << 16) | ((uint32_t) (0x51) << 8) | (uint32_t) (v));
+          id(eep)[0x51] = (uint8_t) (v);
+          id(publish_eep).execute();
+  - platform: template
+    id: crono1_stop
+    name: "Chrono 1 stop"
+    icon: "mdi:clock-end"
+    entity_category: config
+    optimistic: false
+    options: ["OFF", "00:00", "00:10", "00:20", "00:30", "00:40", "00:50", "01:00", "01:10", "01:20", "01:30", "01:40", "01:50", "02:00", "02:10", "02:20", "02:30", "02:40", "02:50", "03:00", "03:10", "03:20", "03:30", "03:40", "03:50", "04:00", "04:10", "04:20", "04:30", "04:40", "04:50", "05:00", "05:10", "05:20", "05:30", "05:40", "05:50", "06:00", "06:10", "06:20", "06:30", "06:40", "06:50", "07:00", "07:10", "07:20", "07:30", "07:40", "07:50", "08:00", "08:10", "08:20", "08:30", "08:40", "08:50", "09:00", "09:10", "09:20", "09:30", "09:40", "09:50", "10:00", "10:10", "10:20", "10:30", "10:40", "10:50", "11:00", "11:10", "11:20", "11:30", "11:40", "11:50", "12:00", "12:10", "12:20", "12:30", "12:40", "12:50", "13:00", "13:10", "13:20", "13:30", "13:40", "13:50", "14:00", "14:10", "14:20", "14:30", "14:40", "14:50", "15:00", "15:10", "15:20", "15:30", "15:40", "15:50", "16:00", "16:10", "16:20", "16:30", "16:40", "16:50", "17:00", "17:10", "17:20", "17:30", "17:40", "17:50", "18:00", "18:10", "18:20", "18:30", "18:40", "18:50", "19:00", "19:10", "19:20", "19:30", "19:40", "19:50", "20:00", "20:10", "20:20", "20:30", "20:40", "20:50", "21:00", "21:10", "21:20", "21:30", "21:40", "21:50", "22:00", "22:10", "22:20", "22:30", "22:40", "22:50", "23:00", "23:10", "23:20", "23:30", "23:40", "23:50"]
+    set_action:
+      - lambda: |-
+          if (!id(eep_ok)[82]) { ESP_LOGW("stove", "0x52 not read yet, write refused"); id(publish_eep).execute(); return; }
+          const std::string s = x;
+          int v = 144;
+          if (s != "OFF") v = atoi(s.substr(0, 2).c_str()) * 6 + atoi(s.substr(3, 2).c_str()) / 10;
+          if (v < 0 || v > 144) return;
+          id(write_queue).push_back((0xA0u << 16) | ((uint32_t) (0x52) << 8) | (uint32_t) (v));
+          id(eep)[0x52] = (uint8_t) (v);
+          id(publish_eep).execute();
+  - platform: template
+    id: crono2_start
+    name: "Chrono 2 start"
+    icon: "mdi:clock-start"
+    entity_category: config
+    optimistic: false
+    options: ["OFF", "00:00", "00:10", "00:20", "00:30", "00:40", "00:50", "01:00", "01:10", "01:20", "01:30", "01:40", "01:50", "02:00", "02:10", "02:20", "02:30", "02:40", "02:50", "03:00", "03:10", "03:20", "03:30", "03:40", "03:50", "04:00", "04:10", "04:20", "04:30", "04:40", "04:50", "05:00", "05:10", "05:20", "05:30", "05:40", "05:50", "06:00", "06:10", "06:20", "06:30", "06:40", "06:50", "07:00", "07:10", "07:20", "07:30", "07:40", "07:50", "08:00", "08:10", "08:20", "08:30", "08:40", "08:50", "09:00", "09:10", "09:20", "09:30", "09:40", "09:50", "10:00", "10:10", "10:20", "10:30", "10:40", "10:50", "11:00", "11:10", "11:20", "11:30", "11:40", "11:50", "12:00", "12:10", "12:20", "12:30", "12:40", "12:50", "13:00", "13:10", "13:20", "13:30", "13:40", "13:50", "14:00", "14:10", "14:20", "14:30", "14:40", "14:50", "15:00", "15:10", "15:20", "15:30", "15:40", "15:50", "16:00", "16:10", "16:20", "16:30", "16:40", "16:50", "17:00", "17:10", "17:20", "17:30", "17:40", "17:50", "18:00", "18:10", "18:20", "18:30", "18:40", "18:50", "19:00", "19:10", "19:20", "19:30", "19:40", "19:50", "20:00", "20:10", "20:20", "20:30", "20:40", "20:50", "21:00", "21:10", "21:20", "21:30", "21:40", "21:50", "22:00", "22:10", "22:20", "22:30", "22:40", "22:50", "23:00", "23:10", "23:20", "23:30", "23:40", "23:50"]
+    set_action:
+      - lambda: |-
+          if (!id(eep_ok)[89]) { ESP_LOGW("stove", "0x59 not read yet, write refused"); id(publish_eep).execute(); return; }
+          const std::string s = x;
+          int v = 144;
+          if (s != "OFF") v = atoi(s.substr(0, 2).c_str()) * 6 + atoi(s.substr(3, 2).c_str()) / 10;
+          if (v < 0 || v > 144) return;
+          id(write_queue).push_back((0xA0u << 16) | ((uint32_t) (0x59) << 8) | (uint32_t) (v));
+          id(eep)[0x59] = (uint8_t) (v);
+          id(publish_eep).execute();
+  - platform: template
+    id: crono2_stop
+    name: "Chrono 2 stop"
+    icon: "mdi:clock-end"
+    entity_category: config
+    optimistic: false
+    options: ["OFF", "00:00", "00:10", "00:20", "00:30", "00:40", "00:50", "01:00", "01:10", "01:20", "01:30", "01:40", "01:50", "02:00", "02:10", "02:20", "02:30", "02:40", "02:50", "03:00", "03:10", "03:20", "03:30", "03:40", "03:50", "04:00", "04:10", "04:20", "04:30", "04:40", "04:50", "05:00", "05:10", "05:20", "05:30", "05:40", "05:50", "06:00", "06:10", "06:20", "06:30", "06:40", "06:50", "07:00", "07:10", "07:20", "07:30", "07:40", "07:50", "08:00", "08:10", "08:20", "08:30", "08:40", "08:50", "09:00", "09:10", "09:20", "09:30", "09:40", "09:50", "10:00", "10:10", "10:20", "10:30", "10:40", "10:50", "11:00", "11:10", "11:20", "11:30", "11:40", "11:50", "12:00", "12:10", "12:20", "12:30", "12:40", "12:50", "13:00", "13:10", "13:20", "13:30", "13:40", "13:50", "14:00", "14:10", "14:20", "14:30", "14:40", "14:50", "15:00", "15:10", "15:20", "15:30", "15:40", "15:50", "16:00", "16:10", "16:20", "16:30", "16:40", "16:50", "17:00", "17:10", "17:20", "17:30", "17:40", "17:50", "18:00", "18:10", "18:20", "18:30", "18:40", "18:50", "19:00", "19:10", "19:20", "19:30", "19:40", "19:50", "20:00", "20:10", "20:20", "20:30", "20:40", "20:50", "21:00", "21:10", "21:20", "21:30", "21:40", "21:50", "22:00", "22:10", "22:20", "22:30", "22:40", "22:50", "23:00", "23:10", "23:20", "23:30", "23:40", "23:50"]
+    set_action:
+      - lambda: |-
+          if (!id(eep_ok)[90]) { ESP_LOGW("stove", "0x5A not read yet, write refused"); id(publish_eep).execute(); return; }
+          const std::string s = x;
+          int v = 144;
+          if (s != "OFF") v = atoi(s.substr(0, 2).c_str()) * 6 + atoi(s.substr(3, 2).c_str()) / 10;
+          if (v < 0 || v > 144) return;
+          id(write_queue).push_back((0xA0u << 16) | ((uint32_t) (0x5A) << 8) | (uint32_t) (v));
+          id(eep)[0x5A] = (uint8_t) (v);
+          id(publish_eep).execute();
+  - platform: template
+    id: crono3_start
+    name: "Chrono 3 start"
+    icon: "mdi:clock-start"
+    entity_category: config
+    optimistic: false
+    options: ["OFF", "00:00", "00:10", "00:20", "00:30", "00:40", "00:50", "01:00", "01:10", "01:20", "01:30", "01:40", "01:50", "02:00", "02:10", "02:20", "02:30", "02:40", "02:50", "03:00", "03:10", "03:20", "03:30", "03:40", "03:50", "04:00", "04:10", "04:20", "04:30", "04:40", "04:50", "05:00", "05:10", "05:20", "05:30", "05:40", "05:50", "06:00", "06:10", "06:20", "06:30", "06:40", "06:50", "07:00", "07:10", "07:20", "07:30", "07:40", "07:50", "08:00", "08:10", "08:20", "08:30", "08:40", "08:50", "09:00", "09:10", "09:20", "09:30", "09:40", "09:50", "10:00", "10:10", "10:20", "10:30", "10:40", "10:50", "11:00", "11:10", "11:20", "11:30", "11:40", "11:50", "12:00", "12:10", "12:20", "12:30", "12:40", "12:50", "13:00", "13:10", "13:20", "13:30", "13:40", "13:50", "14:00", "14:10", "14:20", "14:30", "14:40", "14:50", "15:00", "15:10", "15:20", "15:30", "15:40", "15:50", "16:00", "16:10", "16:20", "16:30", "16:40", "16:50", "17:00", "17:10", "17:20", "17:30", "17:40", "17:50", "18:00", "18:10", "18:20", "18:30", "18:40", "18:50", "19:00", "19:10", "19:20", "19:30", "19:40", "19:50", "20:00", "20:10", "20:20", "20:30", "20:40", "20:50", "21:00", "21:10", "21:20", "21:30", "21:40", "21:50", "22:00", "22:10", "22:20", "22:30", "22:40", "22:50", "23:00", "23:10", "23:20", "23:30", "23:40", "23:50"]
+    set_action:
+      - lambda: |-
+          if (!id(eep_ok)[97]) { ESP_LOGW("stove", "0x61 not read yet, write refused"); id(publish_eep).execute(); return; }
+          const std::string s = x;
+          int v = 144;
+          if (s != "OFF") v = atoi(s.substr(0, 2).c_str()) * 6 + atoi(s.substr(3, 2).c_str()) / 10;
+          if (v < 0 || v > 144) return;
+          id(write_queue).push_back((0xA0u << 16) | ((uint32_t) (0x61) << 8) | (uint32_t) (v));
+          id(eep)[0x61] = (uint8_t) (v);
+          id(publish_eep).execute();
+  - platform: template
+    id: crono3_stop
+    name: "Chrono 3 stop"
+    icon: "mdi:clock-end"
+    entity_category: config
+    optimistic: false
+    options: ["OFF", "00:00", "00:10", "00:20", "00:30", "00:40", "00:50", "01:00", "01:10", "01:20", "01:30", "01:40", "01:50", "02:00", "02:10", "02:20", "02:30", "02:40", "02:50", "03:00", "03:10", "03:20", "03:30", "03:40", "03:50", "04:00", "04:10", "04:20", "04:30", "04:40", "04:50", "05:00", "05:10", "05:20", "05:30", "05:40", "05:50", "06:00", "06:10", "06:20", "06:30", "06:40", "06:50", "07:00", "07:10", "07:20", "07:30", "07:40", "07:50", "08:00", "08:10", "08:20", "08:30", "08:40", "08:50", "09:00", "09:10", "09:20", "09:30", "09:40", "09:50", "10:00", "10:10", "10:20", "10:30", "10:40", "10:50", "11:00", "11:10", "11:20", "11:30", "11:40", "11:50", "12:00", "12:10", "12:20", "12:30", "12:40", "12:50", "13:00", "13:10", "13:20", "13:30", "13:40", "13:50", "14:00", "14:10", "14:20", "14:30", "14:40", "14:50", "15:00", "15:10", "15:20", "15:30", "15:40", "15:50", "16:00", "16:10", "16:20", "16:30", "16:40", "16:50", "17:00", "17:10", "17:20", "17:30", "17:40", "17:50", "18:00", "18:10", "18:20", "18:30", "18:40", "18:50", "19:00", "19:10", "19:20", "19:30", "19:40", "19:50", "20:00", "20:10", "20:20", "20:30", "20:40", "20:50", "21:00", "21:10", "21:20", "21:30", "21:40", "21:50", "22:00", "22:10", "22:20", "22:30", "22:40", "22:50", "23:00", "23:10", "23:20", "23:30", "23:40", "23:50"]
+    set_action:
+      - lambda: |-
+          if (!id(eep_ok)[98]) { ESP_LOGW("stove", "0x62 not read yet, write refused"); id(publish_eep).execute(); return; }
+          const std::string s = x;
+          int v = 144;
+          if (s != "OFF") v = atoi(s.substr(0, 2).c_str()) * 6 + atoi(s.substr(3, 2).c_str()) / 10;
+          if (v < 0 || v > 144) return;
+          id(write_queue).push_back((0xA0u << 16) | ((uint32_t) (0x62) << 8) | (uint32_t) (v));
+          id(eep)[0x62] = (uint8_t) (v);
+          id(publish_eep).execute();
+  - platform: template
+    id: crono4_start
+    name: "Chrono 4 start"
+    icon: "mdi:clock-start"
+    entity_category: config
+    optimistic: false
+    options: ["OFF", "00:00", "00:10", "00:20", "00:30", "00:40", "00:50", "01:00", "01:10", "01:20", "01:30", "01:40", "01:50", "02:00", "02:10", "02:20", "02:30", "02:40", "02:50", "03:00", "03:10", "03:20", "03:30", "03:40", "03:50", "04:00", "04:10", "04:20", "04:30", "04:40", "04:50", "05:00", "05:10", "05:20", "05:30", "05:40", "05:50", "06:00", "06:10", "06:20", "06:30", "06:40", "06:50", "07:00", "07:10", "07:20", "07:30", "07:40", "07:50", "08:00", "08:10", "08:20", "08:30", "08:40", "08:50", "09:00", "09:10", "09:20", "09:30", "09:40", "09:50", "10:00", "10:10", "10:20", "10:30", "10:40", "10:50", "11:00", "11:10", "11:20", "11:30", "11:40", "11:50", "12:00", "12:10", "12:20", "12:30", "12:40", "12:50", "13:00", "13:10", "13:20", "13:30", "13:40", "13:50", "14:00", "14:10", "14:20", "14:30", "14:40", "14:50", "15:00", "15:10", "15:20", "15:30", "15:40", "15:50", "16:00", "16:10", "16:20", "16:30", "16:40", "16:50", "17:00", "17:10", "17:20", "17:30", "17:40", "17:50", "18:00", "18:10", "18:20", "18:30", "18:40", "18:50", "19:00", "19:10", "19:20", "19:30", "19:40", "19:50", "20:00", "20:10", "20:20", "20:30", "20:40", "20:50", "21:00", "21:10", "21:20", "21:30", "21:40", "21:50", "22:00", "22:10", "22:20", "22:30", "22:40", "22:50", "23:00", "23:10", "23:20", "23:30", "23:40", "23:50"]
+    set_action:
+      - lambda: |-
+          if (!id(eep_ok)[105]) { ESP_LOGW("stove", "0x69 not read yet, write refused"); id(publish_eep).execute(); return; }
+          const std::string s = x;
+          int v = 144;
+          if (s != "OFF") v = atoi(s.substr(0, 2).c_str()) * 6 + atoi(s.substr(3, 2).c_str()) / 10;
+          if (v < 0 || v > 144) return;
+          id(write_queue).push_back((0xA0u << 16) | ((uint32_t) (0x69) << 8) | (uint32_t) (v));
+          id(eep)[0x69] = (uint8_t) (v);
+          id(publish_eep).execute();
+  - platform: template
+    id: crono4_stop
+    name: "Chrono 4 stop"
+    icon: "mdi:clock-end"
+    entity_category: config
+    optimistic: false
+    options: ["OFF", "00:00", "00:10", "00:20", "00:30", "00:40", "00:50", "01:00", "01:10", "01:20", "01:30", "01:40", "01:50", "02:00", "02:10", "02:20", "02:30", "02:40", "02:50", "03:00", "03:10", "03:20", "03:30", "03:40", "03:50", "04:00", "04:10", "04:20", "04:30", "04:40", "04:50", "05:00", "05:10", "05:20", "05:30", "05:40", "05:50", "06:00", "06:10", "06:20", "06:30", "06:40", "06:50", "07:00", "07:10", "07:20", "07:30", "07:40", "07:50", "08:00", "08:10", "08:20", "08:30", "08:40", "08:50", "09:00", "09:10", "09:20", "09:30", "09:40", "09:50", "10:00", "10:10", "10:20", "10:30", "10:40", "10:50", "11:00", "11:10", "11:20", "11:30", "11:40", "11:50", "12:00", "12:10", "12:20", "12:30", "12:40", "12:50", "13:00", "13:10", "13:20", "13:30", "13:40", "13:50", "14:00", "14:10", "14:20", "14:30", "14:40", "14:50", "15:00", "15:10", "15:20", "15:30", "15:40", "15:50", "16:00", "16:10", "16:20", "16:30", "16:40", "16:50", "17:00", "17:10", "17:20", "17:30", "17:40", "17:50", "18:00", "18:10", "18:20", "18:30", "18:40", "18:50", "19:00", "19:10", "19:20", "19:30", "19:40", "19:50", "20:00", "20:10", "20:20", "20:30", "20:40", "20:50", "21:00", "21:10", "21:20", "21:30", "21:40", "21:50", "22:00", "22:10", "22:20", "22:30", "22:40", "22:50", "23:00", "23:10", "23:20", "23:30", "23:40", "23:50"]
+    set_action:
+      - lambda: |-
+          if (!id(eep_ok)[106]) { ESP_LOGW("stove", "0x6A not read yet, write refused"); id(publish_eep).execute(); return; }
+          const std::string s = x;
+          int v = 144;
+          if (s != "OFF") v = atoi(s.substr(0, 2).c_str()) * 6 + atoi(s.substr(3, 2).c_str()) / 10;
+          if (v < 0 || v > 144) return;
+          id(write_queue).push_back((0xA0u << 16) | ((uint32_t) (0x6A) << 8) | (uint32_t) (v));
+          id(eep)[0x6A] = (uint8_t) (v);
+          id(publish_eep).execute();
+  - platform: template
+    id: crono5_start
+    name: "Chrono 5 start"
+    icon: "mdi:clock-start"
+    entity_category: config
+    optimistic: false
+    options: ["OFF", "00:00", "00:10", "00:20", "00:30", "00:40", "00:50", "01:00", "01:10", "01:20", "01:30", "01:40", "01:50", "02:00", "02:10", "02:20", "02:30", "02:40", "02:50", "03:00", "03:10", "03:20", "03:30", "03:40", "03:50", "04:00", "04:10", "04:20", "04:30", "04:40", "04:50", "05:00", "05:10", "05:20", "05:30", "05:40", "05:50", "06:00", "06:10", "06:20", "06:30", "06:40", "06:50", "07:00", "07:10", "07:20", "07:30", "07:40", "07:50", "08:00", "08:10", "08:20", "08:30", "08:40", "08:50", "09:00", "09:10", "09:20", "09:30", "09:40", "09:50", "10:00", "10:10", "10:20", "10:30", "10:40", "10:50", "11:00", "11:10", "11:20", "11:30", "11:40", "11:50", "12:00", "12:10", "12:20", "12:30", "12:40", "12:50", "13:00", "13:10", "13:20", "13:30", "13:40", "13:50", "14:00", "14:10", "14:20", "14:30", "14:40", "14:50", "15:00", "15:10", "15:20", "15:30", "15:40", "15:50", "16:00", "16:10", "16:20", "16:30", "16:40", "16:50", "17:00", "17:10", "17:20", "17:30", "17:40", "17:50", "18:00", "18:10", "18:20", "18:30", "18:40", "18:50", "19:00", "19:10", "19:20", "19:30", "19:40", "19:50", "20:00", "20:10", "20:20", "20:30", "20:40", "20:50", "21:00", "21:10", "21:20", "21:30", "21:40", "21:50", "22:00", "22:10", "22:20", "22:30", "22:40", "22:50", "23:00", "23:10", "23:20", "23:30", "23:40", "23:50"]
+    set_action:
+      - lambda: |-
+          if (!id(eep_ok)[113]) { ESP_LOGW("stove", "0x71 not read yet, write refused"); id(publish_eep).execute(); return; }
+          const std::string s = x;
+          int v = 144;
+          if (s != "OFF") v = atoi(s.substr(0, 2).c_str()) * 6 + atoi(s.substr(3, 2).c_str()) / 10;
+          if (v < 0 || v > 144) return;
+          id(write_queue).push_back((0xA0u << 16) | ((uint32_t) (0x71) << 8) | (uint32_t) (v));
+          id(eep)[0x71] = (uint8_t) (v);
+          id(publish_eep).execute();
+  - platform: template
+    id: crono5_stop
+    name: "Chrono 5 stop"
+    icon: "mdi:clock-end"
+    entity_category: config
+    optimistic: false
+    options: ["OFF", "00:00", "00:10", "00:20", "00:30", "00:40", "00:50", "01:00", "01:10", "01:20", "01:30", "01:40", "01:50", "02:00", "02:10", "02:20", "02:30", "02:40", "02:50", "03:00", "03:10", "03:20", "03:30", "03:40", "03:50", "04:00", "04:10", "04:20", "04:30", "04:40", "04:50", "05:00", "05:10", "05:20", "05:30", "05:40", "05:50", "06:00", "06:10", "06:20", "06:30", "06:40", "06:50", "07:00", "07:10", "07:20", "07:30", "07:40", "07:50", "08:00", "08:10", "08:20", "08:30", "08:40", "08:50", "09:00", "09:10", "09:20", "09:30", "09:40", "09:50", "10:00", "10:10", "10:20", "10:30", "10:40", "10:50", "11:00", "11:10", "11:20", "11:30", "11:40", "11:50", "12:00", "12:10", "12:20", "12:30", "12:40", "12:50", "13:00", "13:10", "13:20", "13:30", "13:40", "13:50", "14:00", "14:10", "14:20", "14:30", "14:40", "14:50", "15:00", "15:10", "15:20", "15:30", "15:40", "15:50", "16:00", "16:10", "16:20", "16:30", "16:40", "16:50", "17:00", "17:10", "17:20", "17:30", "17:40", "17:50", "18:00", "18:10", "18:20", "18:30", "18:40", "18:50", "19:00", "19:10", "19:20", "19:30", "19:40", "19:50", "20:00", "20:10", "20:20", "20:30", "20:40", "20:50", "21:00", "21:10", "21:20", "21:30", "21:40", "21:50", "22:00", "22:10", "22:20", "22:30", "22:40", "22:50", "23:00", "23:10", "23:20", "23:30", "23:40", "23:50"]
+    set_action:
+      - lambda: |-
+          if (!id(eep_ok)[114]) { ESP_LOGW("stove", "0x72 not read yet, write refused"); id(publish_eep).execute(); return; }
+          const std::string s = x;
+          int v = 144;
+          if (s != "OFF") v = atoi(s.substr(0, 2).c_str()) * 6 + atoi(s.substr(3, 2).c_str()) / 10;
+          if (v < 0 || v > 144) return;
+          id(write_queue).push_back((0xA0u << 16) | ((uint32_t) (0x72) << 8) | (uint32_t) (v));
+          id(eep)[0x72] = (uint8_t) (v);
+          id(publish_eep).execute();
+  - platform: template
+    id: crono6_start
+    name: "Chrono 6 start"
+    icon: "mdi:clock-start"
+    entity_category: config
+    optimistic: false
+    options: ["OFF", "00:00", "00:10", "00:20", "00:30", "00:40", "00:50", "01:00", "01:10", "01:20", "01:30", "01:40", "01:50", "02:00", "02:10", "02:20", "02:30", "02:40", "02:50", "03:00", "03:10", "03:20", "03:30", "03:40", "03:50", "04:00", "04:10", "04:20", "04:30", "04:40", "04:50", "05:00", "05:10", "05:20", "05:30", "05:40", "05:50", "06:00", "06:10", "06:20", "06:30", "06:40", "06:50", "07:00", "07:10", "07:20", "07:30", "07:40", "07:50", "08:00", "08:10", "08:20", "08:30", "08:40", "08:50", "09:00", "09:10", "09:20", "09:30", "09:40", "09:50", "10:00", "10:10", "10:20", "10:30", "10:40", "10:50", "11:00", "11:10", "11:20", "11:30", "11:40", "11:50", "12:00", "12:10", "12:20", "12:30", "12:40", "12:50", "13:00", "13:10", "13:20", "13:30", "13:40", "13:50", "14:00", "14:10", "14:20", "14:30", "14:40", "14:50", "15:00", "15:10", "15:20", "15:30", "15:40", "15:50", "16:00", "16:10", "16:20", "16:30", "16:40", "16:50", "17:00", "17:10", "17:20", "17:30", "17:40", "17:50", "18:00", "18:10", "18:20", "18:30", "18:40", "18:50", "19:00", "19:10", "19:20", "19:30", "19:40", "19:50", "20:00", "20:10", "20:20", "20:30", "20:40", "20:50", "21:00", "21:10", "21:20", "21:30", "21:40", "21:50", "22:00", "22:10", "22:20", "22:30", "22:40", "22:50", "23:00", "23:10", "23:20", "23:30", "23:40", "23:50"]
+    set_action:
+      - lambda: |-
+          if (!id(eep_ok)[151]) { ESP_LOGW("stove", "0x97 not read yet, write refused"); id(publish_eep).execute(); return; }
+          const std::string s = x;
+          int v = 144;
+          if (s != "OFF") v = atoi(s.substr(0, 2).c_str()) * 6 + atoi(s.substr(3, 2).c_str()) / 10;
+          if (v < 0 || v > 144) return;
+          id(write_queue).push_back((0xA0u << 16) | ((uint32_t) (0x97) << 8) | (uint32_t) (v));
+          id(eep)[0x97] = (uint8_t) (v);
+          id(publish_eep).execute();
+  - platform: template
+    id: crono6_stop
+    name: "Chrono 6 stop"
+    icon: "mdi:clock-end"
+    entity_category: config
+    optimistic: false
+    options: ["OFF", "00:00", "00:10", "00:20", "00:30", "00:40", "00:50", "01:00", "01:10", "01:20", "01:30", "01:40", "01:50", "02:00", "02:10", "02:20", "02:30", "02:40", "02:50", "03:00", "03:10", "03:20", "03:30", "03:40", "03:50", "04:00", "04:10", "04:20", "04:30", "04:40", "04:50", "05:00", "05:10", "05:20", "05:30", "05:40", "05:50", "06:00", "06:10", "06:20", "06:30", "06:40", "06:50", "07:00", "07:10", "07:20", "07:30", "07:40", "07:50", "08:00", "08:10", "08:20", "08:30", "08:40", "08:50", "09:00", "09:10", "09:20", "09:30", "09:40", "09:50", "10:00", "10:10", "10:20", "10:30", "10:40", "10:50", "11:00", "11:10", "11:20", "11:30", "11:40", "11:50", "12:00", "12:10", "12:20", "12:30", "12:40", "12:50", "13:00", "13:10", "13:20", "13:30", "13:40", "13:50", "14:00", "14:10", "14:20", "14:30", "14:40", "14:50", "15:00", "15:10", "15:20", "15:30", "15:40", "15:50", "16:00", "16:10", "16:20", "16:30", "16:40", "16:50", "17:00", "17:10", "17:20", "17:30", "17:40", "17:50", "18:00", "18:10", "18:20", "18:30", "18:40", "18:50", "19:00", "19:10", "19:20", "19:30", "19:40", "19:50", "20:00", "20:10", "20:20", "20:30", "20:40", "20:50", "21:00", "21:10", "21:20", "21:30", "21:40", "21:50", "22:00", "22:10", "22:20", "22:30", "22:40", "22:50", "23:00", "23:10", "23:20", "23:30", "23:40", "23:50"]
+    set_action:
+      - lambda: |-
+          if (!id(eep_ok)[152]) { ESP_LOGW("stove", "0x98 not read yet, write refused"); id(publish_eep).execute(); return; }
+          const std::string s = x;
+          int v = 144;
+          if (s != "OFF") v = atoi(s.substr(0, 2).c_str()) * 6 + atoi(s.substr(3, 2).c_str()) / 10;
+          if (v < 0 || v > 144) return;
+          id(write_queue).push_back((0xA0u << 16) | ((uint32_t) (0x98) << 8) | (uint32_t) (v));
+          id(eep)[0x98] = (uint8_t) (v);
+          id(publish_eep).execute();
+  - platform: template
+    id: energy_stop
+    name: "Energy saving stop"
+    icon: "mdi:leaf"
+    entity_category: config
+    optimistic: false
+    options: ["OFF", "+1", "+2", "+3"]
+    set_action:
+      - lambda: |-
+          if (!id(eep_ok)[144]) { ESP_LOGW("stove", "0x90 not read yet, write refused"); id(publish_eep).execute(); return; }
+          const std::string s = x;
+          int v = -1;
+          if (s == "OFF") v = 0;
+          if (s == "+1") v = 1;
+          if (s == "+2") v = 2;
+          if (s == "+3") v = 3;
+          if (v < 0) return;
+          if (v != 0 && ((id(eep)[0x48] == 1) || (id(eep)[0x25] == 1 || id(eep)[0x28] == 1))) {
+            ESP_LOGW("stove", "energy saving not allowed with external thermostat STOP or natural mode");
+            id(last_command).publish_state("Refused: energy saving not allowed with external thermostat STOP or natural mode");
+            id(publish_eep).execute();
+            return;
+          }
+          id(write_queue).push_back((0xA0u << 16) | ((uint32_t) (0x90) << 8) | (uint32_t) (v));
+          id(eep)[0x90] = (uint8_t) (v);
+          id(publish_eep).execute();
+  - platform: template
+    id: energy_start
+    name: "Energy saving start"
+    icon: "mdi:leaf"
+    entity_category: config
+    optimistic: false
+    options: ["OFF", "-1", "-2", "-3"]
+    set_action:
+      - lambda: |-
+          if (!id(eep_ok)[145]) { ESP_LOGW("stove", "0x91 not read yet, write refused"); id(publish_eep).execute(); return; }
+          const std::string s = x;
+          int v = -1;
+          if (s == "OFF") v = 0;
+          if (s == "-1") v = 1;
+          if (s == "-2") v = 2;
+          if (s == "-3") v = 3;
+          if (v < 0) return;
+          if (v != 0 && ((id(eep)[0x48] == 1) || (id(eep)[0x25] == 1 || id(eep)[0x28] == 1))) {
+            ESP_LOGW("stove", "energy saving not allowed with external thermostat STOP or natural mode");
+            id(last_command).publish_state("Refused: energy saving not allowed with external thermostat STOP or natural mode");
+            id(publish_eep).execute();
+            return;
+          }
+          id(write_queue).push_back((0xA0u << 16) | ((uint32_t) (0x91) << 8) | (uint32_t) (v));
+          id(eep)[0x91] = (uint8_t) (v);
+          id(publish_eep).execute();
+  - platform: template
+    id: ext_thermostat_mode
+    name: "External thermostat mode"
+    icon: "mdi:thermostat-box"
+    entity_category: config
+    optimistic: false
+    options: ["MODULATE", "STOP"]
+    set_action:
+      - lambda: |-
+          if (!id(eep_ok)[72]) { ESP_LOGW("stove", "0x48 not read yet, write refused"); id(publish_eep).execute(); return; }
+          const std::string s = x;
+          int v = -1;
+          if (s == "MODULATE") v = 0;
+          if (s == "STOP") v = 1;
+          if (v < 0) return;
+          if (v == 1 && (id(eep)[0x90] != 0 || id(eep)[0x91] != 0)) {
+            ESP_LOGW("stove", "external thermostat STOP not allowed with energy saving");
+            id(last_command).publish_state("Refused: external thermostat STOP not allowed with energy saving");
+            id(publish_eep).execute();
+            return;
+          }
+          id(write_queue).push_back((0xA0u << 16) | ((uint32_t) (0x48) << 8) | (uint32_t) (v));
+          id(eep)[0x48] = (uint8_t) (v);
+          id(publish_eep).execute();
+  - platform: template
+    id: ext_thermostat_contact
+    name: "External thermostat contact"
+    icon: "mdi:electric-switch"
+    entity_category: config
+    optimistic: false
+    options: ["N-O", "N-C"]
+    set_action:
+      - lambda: |-
+          if (!id(eep_ok)[73]) { ESP_LOGW("stove", "0x49 not read yet, write refused"); id(publish_eep).execute(); return; }
+          const std::string s = x;
+          int v = -1;
+          if (s == "N-O") v = 0;
+          if (s == "N-C") v = 1;
+          if (v < 0) return;
+          id(write_queue).push_back((0xA0u << 16) | ((uint32_t) (0x49) << 8) | (uint32_t) (v));
+          id(eep)[0x49] = (uint8_t) (v);
+          id(publish_eep).execute();
+  - platform: template
+    id: natural_mode
+    name: "Natural mode"
+    icon: "mdi:weather-night"
+    entity_category: config
+    optimistic: false
+    options: ["MAN", "AUTO"]
+    set_action:
+      - lambda: |-
+          if (!id(eep_ok)[37]) { ESP_LOGW("stove", "0x25 not read yet, write refused"); id(publish_eep).execute(); return; }
+          const std::string s = x;
+          int v = -1;
+          if (s == "MAN") v = 0;
+          if (s == "AUTO") v = 1;
+          if (v < 0) return;
+          if (v == 1 && (id(eep)[0x90] != 0 || id(eep)[0x91] != 0)) {
+            ESP_LOGW("stove", "natural mode not allowed with energy saving");
+            id(last_command).publish_state("Refused: natural mode not allowed with energy saving");
+            id(publish_eep).execute();
+            return;
+          }
+          id(write_queue).push_back((0xA0u << 16) | ((uint32_t) (0x25) << 8) | (uint32_t) (v));
+          id(eep)[0x25] = (uint8_t) (v);
+          id(publish_eep).execute();
+  - platform: template
+    id: natural_start
+    name: "Natural mode start"
+    icon: "mdi:clock-start"
+    entity_category: config
+    optimistic: false
+    options: ["OFF", "00:00", "00:10", "00:20", "00:30", "00:40", "00:50", "01:00", "01:10", "01:20", "01:30", "01:40", "01:50", "02:00", "02:10", "02:20", "02:30", "02:40", "02:50", "03:00", "03:10", "03:20", "03:30", "03:40", "03:50", "04:00", "04:10", "04:20", "04:30", "04:40", "04:50", "05:00", "05:10", "05:20", "05:30", "05:40", "05:50", "06:00", "06:10", "06:20", "06:30", "06:40", "06:50", "07:00", "07:10", "07:20", "07:30", "07:40", "07:50", "08:00", "08:10", "08:20", "08:30", "08:40", "08:50", "09:00", "09:10", "09:20", "09:30", "09:40", "09:50", "10:00", "10:10", "10:20", "10:30", "10:40", "10:50", "11:00", "11:10", "11:20", "11:30", "11:40", "11:50", "12:00", "12:10", "12:20", "12:30", "12:40", "12:50", "13:00", "13:10", "13:20", "13:30", "13:40", "13:50", "14:00", "14:10", "14:20", "14:30", "14:40", "14:50", "15:00", "15:10", "15:20", "15:30", "15:40", "15:50", "16:00", "16:10", "16:20", "16:30", "16:40", "16:50", "17:00", "17:10", "17:20", "17:30", "17:40", "17:50", "18:00", "18:10", "18:20", "18:30", "18:40", "18:50", "19:00", "19:10", "19:20", "19:30", "19:40", "19:50", "20:00", "20:10", "20:20", "20:30", "20:40", "20:50", "21:00", "21:10", "21:20", "21:30", "21:40", "21:50", "22:00", "22:10", "22:20", "22:30", "22:40", "22:50", "23:00", "23:10", "23:20", "23:30", "23:40", "23:50"]
+    set_action:
+      - lambda: |-
+          if (!id(eep_ok)[38]) { ESP_LOGW("stove", "0x26 not read yet, write refused"); id(publish_eep).execute(); return; }
+          const std::string s = x;
+          int v = 144;
+          if (s != "OFF") v = atoi(s.substr(0, 2).c_str()) * 6 + atoi(s.substr(3, 2).c_str()) / 10;
+          if (v < 0 || v > 144) return;
+          id(write_queue).push_back((0xA0u << 16) | ((uint32_t) (0x26) << 8) | (uint32_t) (v));
+          id(eep)[0x26] = (uint8_t) (v);
+          id(publish_eep).execute();
+  - platform: template
+    id: natural_stop
+    name: "Natural mode stop"
+    icon: "mdi:clock-end"
+    entity_category: config
+    optimistic: false
+    options: ["OFF", "00:00", "00:10", "00:20", "00:30", "00:40", "00:50", "01:00", "01:10", "01:20", "01:30", "01:40", "01:50", "02:00", "02:10", "02:20", "02:30", "02:40", "02:50", "03:00", "03:10", "03:20", "03:30", "03:40", "03:50", "04:00", "04:10", "04:20", "04:30", "04:40", "04:50", "05:00", "05:10", "05:20", "05:30", "05:40", "05:50", "06:00", "06:10", "06:20", "06:30", "06:40", "06:50", "07:00", "07:10", "07:20", "07:30", "07:40", "07:50", "08:00", "08:10", "08:20", "08:30", "08:40", "08:50", "09:00", "09:10", "09:20", "09:30", "09:40", "09:50", "10:00", "10:10", "10:20", "10:30", "10:40", "10:50", "11:00", "11:10", "11:20", "11:30", "11:40", "11:50", "12:00", "12:10", "12:20", "12:30", "12:40", "12:50", "13:00", "13:10", "13:20", "13:30", "13:40", "13:50", "14:00", "14:10", "14:20", "14:30", "14:40", "14:50", "15:00", "15:10", "15:20", "15:30", "15:40", "15:50", "16:00", "16:10", "16:20", "16:30", "16:40", "16:50", "17:00", "17:10", "17:20", "17:30", "17:40", "17:50", "18:00", "18:10", "18:20", "18:30", "18:40", "18:50", "19:00", "19:10", "19:20", "19:30", "19:40", "19:50", "20:00", "20:10", "20:20", "20:30", "20:40", "20:50", "21:00", "21:10", "21:20", "21:30", "21:40", "21:50", "22:00", "22:10", "22:20", "22:30", "22:40", "22:50", "23:00", "23:10", "23:20", "23:30", "23:40", "23:50"]
+    set_action:
+      - lambda: |-
+          if (!id(eep_ok)[39]) { ESP_LOGW("stove", "0x27 not read yet, write refused"); id(publish_eep).execute(); return; }
+          const std::string s = x;
+          int v = 144;
+          if (s != "OFF") v = atoi(s.substr(0, 2).c_str()) * 6 + atoi(s.substr(3, 2).c_str()) / 10;
+          if (v < 0 || v > 144) return;
+          id(write_queue).push_back((0xA0u << 16) | ((uint32_t) (0x27) << 8) | (uint32_t) (v));
+          id(eep)[0x27] = (uint8_t) (v);
+          id(publish_eep).execute();
+  # How the on/off command is sent (see notes at the top of the file)
+  - platform: template
+    id: onoff_method
+    name: "On/off method"
+    icon: "mdi:power-settings"
+    entity_category: config
+    optimistic: true
+    restore_value: true
+    options: ["E8 command register", "21 state register"]
+    initial_option: "E8 command register"
+  - platform: template
+    id: debug_bank
+    name: "Debug register bank"
+    icon: "mdi:bug"
+    entity_category: diagnostic
+    disabled_by_default: true
+    optimistic: true
+    restore_value: true
+    options: ["RAM", "EEPROM"]
+    initial_option: "EEPROM"
+
+switch:
+  # Main on/off (EXPERIMENTAL). State follows the stove state register.
+  - platform: template
+    id: stove_switch
+    name: "Stove"
+    icon: "mdi:fireplace"
+    optimistic: false
+    restore_mode: DISABLED
+    turn_on_action:
+      - lambda: |-
+          if (!id(ram_ok)[0x21] || !id(ram_ok)[0x33] || !id(stove_link).state) {
+            id(last_command).publish_state("Refused: stove state unknown");
+            id(publish_ram).execute();
+            return;
+          }
+          const uint8_t s = id(ram)[0x21];
+          if (s != 0) {
+            id(last_command).publish_state("Refused: turn on only from Off");
+            id(publish_ram).execute();
+            return;
+          }
+          if (id(ram)[0x33] != 0) {
+            id(last_command).publish_state("Refused: alarm active");
+            id(publish_ram).execute();
+            return;
+          }
+          const std::string method = id(onoff_method).current_option();
+          const bool use_e8 = method != "21 state register";
+          const uint8_t addr = use_e8 ? 0xE8 : 0x21;
+          const uint8_t val = use_e8 ? 0x55 : 0x01;
+          id(write_queue).push_back((0x80u << 16) | ((uint32_t) addr << 8) | val);
+          id(cmd_pending) = 1;
+          id(cmd_ms) = millis();
+          id(last_command).publish_state(use_e8 ? "Turn on sent (E8=55)" : "Turn on sent (21=01)");
+          id(publish_ram).execute();
+    turn_off_action:
+      - lambda: |-
+          if (!id(ram_ok)[0x21] || !id(stove_link).state) {
+            id(last_command).publish_state("Refused: stove state unknown");
+            id(publish_ram).execute();
+            return;
+          }
+          const uint8_t s = id(ram)[0x21];
+          if (!((s >= 1 && s <= 5) || s == 7)) {
+            id(last_command).publish_state("Refused: stove is not running");
+            id(publish_ram).execute();
+            return;
+          }
+          const std::string method = id(onoff_method).current_option();
+          const bool use_e8 = method != "21 state register";
+          const uint8_t addr = use_e8 ? 0xE8 : 0x21;
+          const uint8_t val = use_e8 ? 0xAA : 0x06;
+          id(write_queue).push_back((0x80u << 16) | ((uint32_t) addr << 8) | val);
+          id(cmd_pending) = 2;
+          id(cmd_ms) = millis();
+          id(last_command).publish_state(use_e8 ? "Turn off sent (E8=AA)" : "Turn off sent (21=06)");
+          id(publish_ram).execute();
+  - platform: template
+    id: clock_auto_sync
+    name: "Clock auto sync"
+    icon: "mdi:clock-check-outline"
+    entity_category: config
+    optimistic: true
+    restore_mode: RESTORE_DEFAULT_OFF
+  - platform: template
+    id: natural_manual_on
+    name: "Natural mode manual on"
+    icon: "mdi:weather-night"
+    entity_category: config
+    optimistic: false
+    restore_mode: DISABLED
+    turn_on_action:
+      - lambda: |-
+          if (!id(eep_ok)[40]) { ESP_LOGW("stove", "0x28 not read yet, write refused"); id(publish_eep).execute(); return; }
+          if ((id(eep)[0x90] != 0 || id(eep)[0x91] != 0)) {
+            ESP_LOGW("stove", "natural mode not allowed with energy saving");
+            id(last_command).publish_state("Refused: natural mode not allowed with energy saving");
+            id(publish_eep).execute();
+            return;
+          }
+          const uint8_t v = 1;
+          id(write_queue).push_back((0xA0u << 16) | ((uint32_t) (0x28) << 8) | (uint32_t) (v));
+          id(eep)[0x28] = (uint8_t) (v);
+          id(publish_eep).execute();
+    turn_off_action:
+      - lambda: |-
+          if (!id(eep_ok)[40]) { ESP_LOGW("stove", "0x28 not read yet, write refused"); id(publish_eep).execute(); return; }
+          const uint8_t v = 0;
+          id(write_queue).push_back((0xA0u << 16) | ((uint32_t) (0x28) << 8) | (uint32_t) (v));
+          id(eep)[0x28] = (uint8_t) (v);
+          id(publish_eep).execute();
+  - platform: template
+    id: crono1_enable
+    name: "Chrono 1 enabled"
+    icon: "mdi:calendar-clock"
+    entity_category: config
+    optimistic: false
+    restore_mode: DISABLED
+    turn_on_action:
+      - lambda: |-
+          if (!id(eep_ok)[80]) { ESP_LOGW("stove", "0x50 not read yet, write refused"); id(publish_eep).execute(); return; }
+          const uint8_t v = 1;
+          id(write_queue).push_back((0xA0u << 16) | ((uint32_t) (0x50) << 8) | (uint32_t) (v));
+          id(eep)[0x50] = (uint8_t) (v);
+          id(publish_eep).execute();
+    turn_off_action:
+      - lambda: |-
+          if (!id(eep_ok)[80]) { ESP_LOGW("stove", "0x50 not read yet, write refused"); id(publish_eep).execute(); return; }
+          const uint8_t v = 0;
+          id(write_queue).push_back((0xA0u << 16) | ((uint32_t) (0x50) << 8) | (uint32_t) (v));
+          id(eep)[0x50] = (uint8_t) (v);
+          id(publish_eep).execute();
+  - platform: template
+    id: crono1_mon
+    name: "Chrono 1 Mon"
+    icon: "mdi:calendar"
+    entity_category: config
+    optimistic: false
+    restore_mode: DISABLED
+    turn_on_action:
+      - lambda: |-
+          if (!id(eep_ok)[87]) { ESP_LOGW("stove", "0x57 not read yet, write refused"); id(publish_eep).execute(); return; }
+          const uint8_t v = (uint8_t) (id(eep)[0x57] | (1 << 0));
+          id(write_queue).push_back((0xA0u << 16) | ((uint32_t) (0x57) << 8) | (uint32_t) (v));
+          id(eep)[0x57] = (uint8_t) (v);
+          id(publish_eep).execute();
+    turn_off_action:
+      - lambda: |-
+          if (!id(eep_ok)[87]) { ESP_LOGW("stove", "0x57 not read yet, write refused"); id(publish_eep).execute(); return; }
+          const uint8_t v = (uint8_t) (id(eep)[0x57] & ~(1 << 0));
+          id(write_queue).push_back((0xA0u << 16) | ((uint32_t) (0x57) << 8) | (uint32_t) (v));
+          id(eep)[0x57] = (uint8_t) (v);
+          id(publish_eep).execute();
+  - platform: template
+    id: crono1_tue
+    name: "Chrono 1 Tue"
+    icon: "mdi:calendar"
+    entity_category: config
+    optimistic: false
+    restore_mode: DISABLED
+    turn_on_action:
+      - lambda: |-
+          if (!id(eep_ok)[87]) { ESP_LOGW("stove", "0x57 not read yet, write refused"); id(publish_eep).execute(); return; }
+          const uint8_t v = (uint8_t) (id(eep)[0x57] | (1 << 1));
+          id(write_queue).push_back((0xA0u << 16) | ((uint32_t) (0x57) << 8) | (uint32_t) (v));
+          id(eep)[0x57] = (uint8_t) (v);
+          id(publish_eep).execute();
+    turn_off_action:
+      - lambda: |-
+          if (!id(eep_ok)[87]) { ESP_LOGW("stove", "0x57 not read yet, write refused"); id(publish_eep).execute(); return; }
+          const uint8_t v = (uint8_t) (id(eep)[0x57] & ~(1 << 1));
+          id(write_queue).push_back((0xA0u << 16) | ((uint32_t) (0x57) << 8) | (uint32_t) (v));
+          id(eep)[0x57] = (uint8_t) (v);
+          id(publish_eep).execute();
+  - platform: template
+    id: crono1_wed
+    name: "Chrono 1 Wed"
+    icon: "mdi:calendar"
+    entity_category: config
+    optimistic: false
+    restore_mode: DISABLED
+    turn_on_action:
+      - lambda: |-
+          if (!id(eep_ok)[87]) { ESP_LOGW("stove", "0x57 not read yet, write refused"); id(publish_eep).execute(); return; }
+          const uint8_t v = (uint8_t) (id(eep)[0x57] | (1 << 2));
+          id(write_queue).push_back((0xA0u << 16) | ((uint32_t) (0x57) << 8) | (uint32_t) (v));
+          id(eep)[0x57] = (uint8_t) (v);
+          id(publish_eep).execute();
+    turn_off_action:
+      - lambda: |-
+          if (!id(eep_ok)[87]) { ESP_LOGW("stove", "0x57 not read yet, write refused"); id(publish_eep).execute(); return; }
+          const uint8_t v = (uint8_t) (id(eep)[0x57] & ~(1 << 2));
+          id(write_queue).push_back((0xA0u << 16) | ((uint32_t) (0x57) << 8) | (uint32_t) (v));
+          id(eep)[0x57] = (uint8_t) (v);
+          id(publish_eep).execute();
+  - platform: template
+    id: crono1_thu
+    name: "Chrono 1 Thu"
+    icon: "mdi:calendar"
+    entity_category: config
+    optimistic: false
+    restore_mode: DISABLED
+    turn_on_action:
+      - lambda: |-
+          if (!id(eep_ok)[87]) { ESP_LOGW("stove", "0x57 not read yet, write refused"); id(publish_eep).execute(); return; }
+          const uint8_t v = (uint8_t) (id(eep)[0x57] | (1 << 3));
+          id(write_queue).push_back((0xA0u << 16) | ((uint32_t) (0x57) << 8) | (uint32_t) (v));
+          id(eep)[0x57] = (uint8_t) (v);
+          id(publish_eep).execute();
+    turn_off_action:
+      - lambda: |-
+          if (!id(eep_ok)[87]) { ESP_LOGW("stove", "0x57 not read yet, write refused"); id(publish_eep).execute(); return; }
+          const uint8_t v = (uint8_t) (id(eep)[0x57] & ~(1 << 3));
+          id(write_queue).push_back((0xA0u << 16) | ((uint32_t) (0x57) << 8) | (uint32_t) (v));
+          id(eep)[0x57] = (uint8_t) (v);
+          id(publish_eep).execute();
+  - platform: template
+    id: crono1_fri
+    name: "Chrono 1 Fri"
+    icon: "mdi:calendar"
+    entity_category: config
+    optimistic: false
+    restore_mode: DISABLED
+    turn_on_action:
+      - lambda: |-
+          if (!id(eep_ok)[87]) { ESP_LOGW("stove", "0x57 not read yet, write refused"); id(publish_eep).execute(); return; }
+          const uint8_t v = (uint8_t) (id(eep)[0x57] | (1 << 4));
+          id(write_queue).push_back((0xA0u << 16) | ((uint32_t) (0x57) << 8) | (uint32_t) (v));
+          id(eep)[0x57] = (uint8_t) (v);
+          id(publish_eep).execute();
+    turn_off_action:
+      - lambda: |-
+          if (!id(eep_ok)[87]) { ESP_LOGW("stove", "0x57 not read yet, write refused"); id(publish_eep).execute(); return; }
+          const uint8_t v = (uint8_t) (id(eep)[0x57] & ~(1 << 4));
+          id(write_queue).push_back((0xA0u << 16) | ((uint32_t) (0x57) << 8) | (uint32_t) (v));
+          id(eep)[0x57] = (uint8_t) (v);
+          id(publish_eep).execute();
+  - platform: template
+    id: crono1_sat
+    name: "Chrono 1 Sat"
+    icon: "mdi:calendar"
+    entity_category: config
+    optimistic: false
+    restore_mode: DISABLED
+    turn_on_action:
+      - lambda: |-
+          if (!id(eep_ok)[87]) { ESP_LOGW("stove", "0x57 not read yet, write refused"); id(publish_eep).execute(); return; }
+          const uint8_t v = (uint8_t) (id(eep)[0x57] | (1 << 5));
+          id(write_queue).push_back((0xA0u << 16) | ((uint32_t) (0x57) << 8) | (uint32_t) (v));
+          id(eep)[0x57] = (uint8_t) (v);
+          id(publish_eep).execute();
+    turn_off_action:
+      - lambda: |-
+          if (!id(eep_ok)[87]) { ESP_LOGW("stove", "0x57 not read yet, write refused"); id(publish_eep).execute(); return; }
+          const uint8_t v = (uint8_t) (id(eep)[0x57] & ~(1 << 5));
+          id(write_queue).push_back((0xA0u << 16) | ((uint32_t) (0x57) << 8) | (uint32_t) (v));
+          id(eep)[0x57] = (uint8_t) (v);
+          id(publish_eep).execute();
+  - platform: template
+    id: crono1_sun
+    name: "Chrono 1 Sun"
+    icon: "mdi:calendar"
+    entity_category: config
+    optimistic: false
+    restore_mode: DISABLED
+    turn_on_action:
+      - lambda: |-
+          if (!id(eep_ok)[87]) { ESP_LOGW("stove", "0x57 not read yet, write refused"); id(publish_eep).execute(); return; }
+          const uint8_t v = (uint8_t) (id(eep)[0x57] | (1 << 6));
+          id(write_queue).push_back((0xA0u << 16) | ((uint32_t) (0x57) << 8) | (uint32_t) (v));
+          id(eep)[0x57] = (uint8_t) (v);
+          id(publish_eep).execute();
+    turn_off_action:
+      - lambda: |-
+          if (!id(eep_ok)[87]) { ESP_LOGW("stove", "0x57 not read yet, write refused"); id(publish_eep).execute(); return; }
+          const uint8_t v = (uint8_t) (id(eep)[0x57] & ~(1 << 6));
+          id(write_queue).push_back((0xA0u << 16) | ((uint32_t) (0x57) << 8) | (uint32_t) (v));
+          id(eep)[0x57] = (uint8_t) (v);
+          id(publish_eep).execute();
+  - platform: template
+    id: crono2_enable
+    name: "Chrono 2 enabled"
+    icon: "mdi:calendar-clock"
+    entity_category: config
+    optimistic: false
+    restore_mode: DISABLED
+    turn_on_action:
+      - lambda: |-
+          if (!id(eep_ok)[88]) { ESP_LOGW("stove", "0x58 not read yet, write refused"); id(publish_eep).execute(); return; }
+          const uint8_t v = 1;
+          id(write_queue).push_back((0xA0u << 16) | ((uint32_t) (0x58) << 8) | (uint32_t) (v));
+          id(eep)[0x58] = (uint8_t) (v);
+          id(publish_eep).execute();
+    turn_off_action:
+      - lambda: |-
+          if (!id(eep_ok)[88]) { ESP_LOGW("stove", "0x58 not read yet, write refused"); id(publish_eep).execute(); return; }
+          const uint8_t v = 0;
+          id(write_queue).push_back((0xA0u << 16) | ((uint32_t) (0x58) << 8) | (uint32_t) (v));
+          id(eep)[0x58] = (uint8_t) (v);
+          id(publish_eep).execute();
+  - platform: template
+    id: crono2_mon
+    name: "Chrono 2 Mon"
+    icon: "mdi:calendar"
+    entity_category: config
+    optimistic: false
+    restore_mode: DISABLED
+    turn_on_action:
+      - lambda: |-
+          if (!id(eep_ok)[95]) { ESP_LOGW("stove", "0x5F not read yet, write refused"); id(publish_eep).execute(); return; }
+          const uint8_t v = (uint8_t) (id(eep)[0x5F] | (1 << 0));
+          id(write_queue).push_back((0xA0u << 16) | ((uint32_t) (0x5F) << 8) | (uint32_t) (v));
+          id(eep)[0x5F] = (uint8_t) (v);
+          id(publish_eep).execute();
+    turn_off_action:
+      - lambda: |-
+          if (!id(eep_ok)[95]) { ESP_LOGW("stove", "0x5F not read yet, write refused"); id(publish_eep).execute(); return; }
+          const uint8_t v = (uint8_t) (id(eep)[0x5F] & ~(1 << 0));
+          id(write_queue).push_back((0xA0u << 16) | ((uint32_t) (0x5F) << 8) | (uint32_t) (v));
+          id(eep)[0x5F] = (uint8_t) (v);
+          id(publish_eep).execute();
+  - platform: template
+    id: crono2_tue
+    name: "Chrono 2 Tue"
+    icon: "mdi:calendar"
+    entity_category: config
+    optimistic: false
+    restore_mode: DISABLED
+    turn_on_action:
+      - lambda: |-
+          if (!id(eep_ok)[95]) { ESP_LOGW("stove", "0x5F not read yet, write refused"); id(publish_eep).execute(); return; }
+          const uint8_t v = (uint8_t) (id(eep)[0x5F] | (1 << 1));
+          id(write_queue).push_back((0xA0u << 16) | ((uint32_t) (0x5F) << 8) | (uint32_t) (v));
+          id(eep)[0x5F] = (uint8_t) (v);
+          id(publish_eep).execute();
+    turn_off_action:
+      - lambda: |-
+          if (!id(eep_ok)[95]) { ESP_LOGW("stove", "0x5F not read yet, write refused"); id(publish_eep).execute(); return; }
+          const uint8_t v = (uint8_t) (id(eep)[0x5F] & ~(1 << 1));
+          id(write_queue).push_back((0xA0u << 16) | ((uint32_t) (0x5F) << 8) | (uint32_t) (v));
+          id(eep)[0x5F] = (uint8_t) (v);
+          id(publish_eep).execute();
+  - platform: template
+    id: crono2_wed
+    name: "Chrono 2 Wed"
+    icon: "mdi:calendar"
+    entity_category: config
+    optimistic: false
+    restore_mode: DISABLED
+    turn_on_action:
+      - lambda: |-
+          if (!id(eep_ok)[95]) { ESP_LOGW("stove", "0x5F not read yet, write refused"); id(publish_eep).execute(); return; }
+          const uint8_t v = (uint8_t) (id(eep)[0x5F] | (1 << 2));
+          id(write_queue).push_back((0xA0u << 16) | ((uint32_t) (0x5F) << 8) | (uint32_t) (v));
+          id(eep)[0x5F] = (uint8_t) (v);
+          id(publish_eep).execute();
+    turn_off_action:
+      - lambda: |-
+          if (!id(eep_ok)[95]) { ESP_LOGW("stove", "0x5F not read yet, write refused"); id(publish_eep).execute(); return; }
+          const uint8_t v = (uint8_t) (id(eep)[0x5F] & ~(1 << 2));
+          id(write_queue).push_back((0xA0u << 16) | ((uint32_t) (0x5F) << 8) | (uint32_t) (v));
+          id(eep)[0x5F] = (uint8_t) (v);
+          id(publish_eep).execute();
+  - platform: template
+    id: crono2_thu
+    name: "Chrono 2 Thu"
+    icon: "mdi:calendar"
+    entity_category: config
+    optimistic: false
+    restore_mode: DISABLED
+    turn_on_action:
+      - lambda: |-
+          if (!id(eep_ok)[95]) { ESP_LOGW("stove", "0x5F not read yet, write refused"); id(publish_eep).execute(); return; }
+          const uint8_t v = (uint8_t) (id(eep)[0x5F] | (1 << 3));
+          id(write_queue).push_back((0xA0u << 16) | ((uint32_t) (0x5F) << 8) | (uint32_t) (v));
+          id(eep)[0x5F] = (uint8_t) (v);
+          id(publish_eep).execute();
+    turn_off_action:
+      - lambda: |-
+          if (!id(eep_ok)[95]) { ESP_LOGW("stove", "0x5F not read yet, write refused"); id(publish_eep).execute(); return; }
+          const uint8_t v = (uint8_t) (id(eep)[0x5F] & ~(1 << 3));
+          id(write_queue).push_back((0xA0u << 16) | ((uint32_t) (0x5F) << 8) | (uint32_t) (v));
+          id(eep)[0x5F] = (uint8_t) (v);
+          id(publish_eep).execute();
+  - platform: template
+    id: crono2_fri
+    name: "Chrono 2 Fri"
+    icon: "mdi:calendar"
+    entity_category: config
+    optimistic: false
+    restore_mode: DISABLED
+    turn_on_action:
+      - lambda: |-
+          if (!id(eep_ok)[95]) { ESP_LOGW("stove", "0x5F not read yet, write refused"); id(publish_eep).execute(); return; }
+          const uint8_t v = (uint8_t) (id(eep)[0x5F] | (1 << 4));
+          id(write_queue).push_back((0xA0u << 16) | ((uint32_t) (0x5F) << 8) | (uint32_t) (v));
+          id(eep)[0x5F] = (uint8_t) (v);
+          id(publish_eep).execute();
+    turn_off_action:
+      - lambda: |-
+          if (!id(eep_ok)[95]) { ESP_LOGW("stove", "0x5F not read yet, write refused"); id(publish_eep).execute(); return; }
+          const uint8_t v = (uint8_t) (id(eep)[0x5F] & ~(1 << 4));
+          id(write_queue).push_back((0xA0u << 16) | ((uint32_t) (0x5F) << 8) | (uint32_t) (v));
+          id(eep)[0x5F] = (uint8_t) (v);
+          id(publish_eep).execute();
+  - platform: template
+    id: crono2_sat
+    name: "Chrono 2 Sat"
+    icon: "mdi:calendar"
+    entity_category: config
+    optimistic: false
+    restore_mode: DISABLED
+    turn_on_action:
+      - lambda: |-
+          if (!id(eep_ok)[95]) { ESP_LOGW("stove", "0x5F not read yet, write refused"); id(publish_eep).execute(); return; }
+          const uint8_t v = (uint8_t) (id(eep)[0x5F] | (1 << 5));
+          id(write_queue).push_back((0xA0u << 16) | ((uint32_t) (0x5F) << 8) | (uint32_t) (v));
+          id(eep)[0x5F] = (uint8_t) (v);
+          id(publish_eep).execute();
+    turn_off_action:
+      - lambda: |-
+          if (!id(eep_ok)[95]) { ESP_LOGW("stove", "0x5F not read yet, write refused"); id(publish_eep).execute(); return; }
+          const uint8_t v = (uint8_t) (id(eep)[0x5F] & ~(1 << 5));
+          id(write_queue).push_back((0xA0u << 16) | ((uint32_t) (0x5F) << 8) | (uint32_t) (v));
+          id(eep)[0x5F] = (uint8_t) (v);
+          id(publish_eep).execute();
+  - platform: template
+    id: crono2_sun
+    name: "Chrono 2 Sun"
+    icon: "mdi:calendar"
+    entity_category: config
+    optimistic: false
+    restore_mode: DISABLED
+    turn_on_action:
+      - lambda: |-
+          if (!id(eep_ok)[95]) { ESP_LOGW("stove", "0x5F not read yet, write refused"); id(publish_eep).execute(); return; }
+          const uint8_t v = (uint8_t) (id(eep)[0x5F] | (1 << 6));
+          id(write_queue).push_back((0xA0u << 16) | ((uint32_t) (0x5F) << 8) | (uint32_t) (v));
+          id(eep)[0x5F] = (uint8_t) (v);
+          id(publish_eep).execute();
+    turn_off_action:
+      - lambda: |-
+          if (!id(eep_ok)[95]) { ESP_LOGW("stove", "0x5F not read yet, write refused"); id(publish_eep).execute(); return; }
+          const uint8_t v = (uint8_t) (id(eep)[0x5F] & ~(1 << 6));
+          id(write_queue).push_back((0xA0u << 16) | ((uint32_t) (0x5F) << 8) | (uint32_t) (v));
+          id(eep)[0x5F] = (uint8_t) (v);
+          id(publish_eep).execute();
+  - platform: template
+    id: crono3_enable
+    name: "Chrono 3 enabled"
+    icon: "mdi:calendar-clock"
+    entity_category: config
+    optimistic: false
+    restore_mode: DISABLED
+    turn_on_action:
+      - lambda: |-
+          if (!id(eep_ok)[96]) { ESP_LOGW("stove", "0x60 not read yet, write refused"); id(publish_eep).execute(); return; }
+          const uint8_t v = 1;
+          id(write_queue).push_back((0xA0u << 16) | ((uint32_t) (0x60) << 8) | (uint32_t) (v));
+          id(eep)[0x60] = (uint8_t) (v);
+          id(publish_eep).execute();
+    turn_off_action:
+      - lambda: |-
+          if (!id(eep_ok)[96]) { ESP_LOGW("stove", "0x60 not read yet, write refused"); id(publish_eep).execute(); return; }
+          const uint8_t v = 0;
+          id(write_queue).push_back((0xA0u << 16) | ((uint32_t) (0x60) << 8) | (uint32_t) (v));
+          id(eep)[0x60] = (uint8_t) (v);
+          id(publish_eep).execute();
+  - platform: template
+    id: crono3_mon
+    name: "Chrono 3 Mon"
+    icon: "mdi:calendar"
+    entity_category: config
+    optimistic: false
+    restore_mode: DISABLED
+    turn_on_action:
+      - lambda: |-
+          if (!id(eep_ok)[103]) { ESP_LOGW("stove", "0x67 not read yet, write refused"); id(publish_eep).execute(); return; }
+          const uint8_t v = (uint8_t) (id(eep)[0x67] | (1 << 0));
+          id(write_queue).push_back((0xA0u << 16) | ((uint32_t) (0x67) << 8) | (uint32_t) (v));
+          id(eep)[0x67] = (uint8_t) (v);
+          id(publish_eep).execute();
+    turn_off_action:
+      - lambda: |-
+          if (!id(eep_ok)[103]) { ESP_LOGW("stove", "0x67 not read yet, write refused"); id(publish_eep).execute(); return; }
+          const uint8_t v = (uint8_t) (id(eep)[0x67] & ~(1 << 0));
+          id(write_queue).push_back((0xA0u << 16) | ((uint32_t) (0x67) << 8) | (uint32_t) (v));
+          id(eep)[0x67] = (uint8_t) (v);
+          id(publish_eep).execute();
+  - platform: template
+    id: crono3_tue
+    name: "Chrono 3 Tue"
+    icon: "mdi:calendar"
+    entity_category: config
+    optimistic: false
+    restore_mode: DISABLED
+    turn_on_action:
+      - lambda: |-
+          if (!id(eep_ok)[103]) { ESP_LOGW("stove", "0x67 not read yet, write refused"); id(publish_eep).execute(); return; }
+          const uint8_t v = (uint8_t) (id(eep)[0x67] | (1 << 1));
+          id(write_queue).push_back((0xA0u << 16) | ((uint32_t) (0x67) << 8) | (uint32_t) (v));
+          id(eep)[0x67] = (uint8_t) (v);
+          id(publish_eep).execute();
+    turn_off_action:
+      - lambda: |-
+          if (!id(eep_ok)[103]) { ESP_LOGW("stove", "0x67 not read yet, write refused"); id(publish_eep).execute(); return; }
+          const uint8_t v = (uint8_t) (id(eep)[0x67] & ~(1 << 1));
+          id(write_queue).push_back((0xA0u << 16) | ((uint32_t) (0x67) << 8) | (uint32_t) (v));
+          id(eep)[0x67] = (uint8_t) (v);
+          id(publish_eep).execute();
+  - platform: template
+    id: crono3_wed
+    name: "Chrono 3 Wed"
+    icon: "mdi:calendar"
+    entity_category: config
+    optimistic: false
+    restore_mode: DISABLED
+    turn_on_action:
+      - lambda: |-
+          if (!id(eep_ok)[103]) { ESP_LOGW("stove", "0x67 not read yet, write refused"); id(publish_eep).execute(); return; }
+          const uint8_t v = (uint8_t) (id(eep)[0x67] | (1 << 2));
+          id(write_queue).push_back((0xA0u << 16) | ((uint32_t) (0x67) << 8) | (uint32_t) (v));
+          id(eep)[0x67] = (uint8_t) (v);
+          id(publish_eep).execute();
+    turn_off_action:
+      - lambda: |-
+          if (!id(eep_ok)[103]) { ESP_LOGW("stove", "0x67 not read yet, write refused"); id(publish_eep).execute(); return; }
+          const uint8_t v = (uint8_t) (id(eep)[0x67] & ~(1 << 2));
+          id(write_queue).push_back((0xA0u << 16) | ((uint32_t) (0x67) << 8) | (uint32_t) (v));
+          id(eep)[0x67] = (uint8_t) (v);
+          id(publish_eep).execute();
+  - platform: template
+    id: crono3_thu
+    name: "Chrono 3 Thu"
+    icon: "mdi:calendar"
+    entity_category: config
+    optimistic: false
+    restore_mode: DISABLED
+    turn_on_action:
+      - lambda: |-
+          if (!id(eep_ok)[103]) { ESP_LOGW("stove", "0x67 not read yet, write refused"); id(publish_eep).execute(); return; }
+          const uint8_t v = (uint8_t) (id(eep)[0x67] | (1 << 3));
+          id(write_queue).push_back((0xA0u << 16) | ((uint32_t) (0x67) << 8) | (uint32_t) (v));
+          id(eep)[0x67] = (uint8_t) (v);
+          id(publish_eep).execute();
+    turn_off_action:
+      - lambda: |-
+          if (!id(eep_ok)[103]) { ESP_LOGW("stove", "0x67 not read yet, write refused"); id(publish_eep).execute(); return; }
+          const uint8_t v = (uint8_t) (id(eep)[0x67] & ~(1 << 3));
+          id(write_queue).push_back((0xA0u << 16) | ((uint32_t) (0x67) << 8) | (uint32_t) (v));
+          id(eep)[0x67] = (uint8_t) (v);
+          id(publish_eep).execute();
+  - platform: template
+    id: crono3_fri
+    name: "Chrono 3 Fri"
+    icon: "mdi:calendar"
+    entity_category: config
+    optimistic: false
+    restore_mode: DISABLED
+    turn_on_action:
+      - lambda: |-
+          if (!id(eep_ok)[103]) { ESP_LOGW("stove", "0x67 not read yet, write refused"); id(publish_eep).execute(); return; }
+          const uint8_t v = (uint8_t) (id(eep)[0x67] | (1 << 4));
+          id(write_queue).push_back((0xA0u << 16) | ((uint32_t) (0x67) << 8) | (uint32_t) (v));
+          id(eep)[0x67] = (uint8_t) (v);
+          id(publish_eep).execute();
+    turn_off_action:
+      - lambda: |-
+          if (!id(eep_ok)[103]) { ESP_LOGW("stove", "0x67 not read yet, write refused"); id(publish_eep).execute(); return; }
+          const uint8_t v = (uint8_t) (id(eep)[0x67] & ~(1 << 4));
+          id(write_queue).push_back((0xA0u << 16) | ((uint32_t) (0x67) << 8) | (uint32_t) (v));
+          id(eep)[0x67] = (uint8_t) (v);
+          id(publish_eep).execute();
+  - platform: template
+    id: crono3_sat
+    name: "Chrono 3 Sat"
+    icon: "mdi:calendar"
+    entity_category: config
+    optimistic: false
+    restore_mode: DISABLED
+    turn_on_action:
+      - lambda: |-
+          if (!id(eep_ok)[103]) { ESP_LOGW("stove", "0x67 not read yet, write refused"); id(publish_eep).execute(); return; }
+          const uint8_t v = (uint8_t) (id(eep)[0x67] | (1 << 5));
+          id(write_queue).push_back((0xA0u << 16) | ((uint32_t) (0x67) << 8) | (uint32_t) (v));
+          id(eep)[0x67] = (uint8_t) (v);
+          id(publish_eep).execute();
+    turn_off_action:
+      - lambda: |-
+          if (!id(eep_ok)[103]) { ESP_LOGW("stove", "0x67 not read yet, write refused"); id(publish_eep).execute(); return; }
+          const uint8_t v = (uint8_t) (id(eep)[0x67] & ~(1 << 5));
+          id(write_queue).push_back((0xA0u << 16) | ((uint32_t) (0x67) << 8) | (uint32_t) (v));
+          id(eep)[0x67] = (uint8_t) (v);
+          id(publish_eep).execute();
+  - platform: template
+    id: crono3_sun
+    name: "Chrono 3 Sun"
+    icon: "mdi:calendar"
+    entity_category: config
+    optimistic: false
+    restore_mode: DISABLED
+    turn_on_action:
+      - lambda: |-
+          if (!id(eep_ok)[103]) { ESP_LOGW("stove", "0x67 not read yet, write refused"); id(publish_eep).execute(); return; }
+          const uint8_t v = (uint8_t) (id(eep)[0x67] | (1 << 6));
+          id(write_queue).push_back((0xA0u << 16) | ((uint32_t) (0x67) << 8) | (uint32_t) (v));
+          id(eep)[0x67] = (uint8_t) (v);
+          id(publish_eep).execute();
+    turn_off_action:
+      - lambda: |-
+          if (!id(eep_ok)[103]) { ESP_LOGW("stove", "0x67 not read yet, write refused"); id(publish_eep).execute(); return; }
+          const uint8_t v = (uint8_t) (id(eep)[0x67] & ~(1 << 6));
+          id(write_queue).push_back((0xA0u << 16) | ((uint32_t) (0x67) << 8) | (uint32_t) (v));
+          id(eep)[0x67] = (uint8_t) (v);
+          id(publish_eep).execute();
+  - platform: template
+    id: crono4_enable
+    name: "Chrono 4 enabled"
+    icon: "mdi:calendar-clock"
+    entity_category: config
+    optimistic: false
+    restore_mode: DISABLED
+    turn_on_action:
+      - lambda: |-
+          if (!id(eep_ok)[104]) { ESP_LOGW("stove", "0x68 not read yet, write refused"); id(publish_eep).execute(); return; }
+          const uint8_t v = 1;
+          id(write_queue).push_back((0xA0u << 16) | ((uint32_t) (0x68) << 8) | (uint32_t) (v));
+          id(eep)[0x68] = (uint8_t) (v);
+          id(publish_eep).execute();
+    turn_off_action:
+      - lambda: |-
+          if (!id(eep_ok)[104]) { ESP_LOGW("stove", "0x68 not read yet, write refused"); id(publish_eep).execute(); return; }
+          const uint8_t v = 0;
+          id(write_queue).push_back((0xA0u << 16) | ((uint32_t) (0x68) << 8) | (uint32_t) (v));
+          id(eep)[0x68] = (uint8_t) (v);
+          id(publish_eep).execute();
+  - platform: template
+    id: crono4_mon
+    name: "Chrono 4 Mon"
+    icon: "mdi:calendar"
+    entity_category: config
+    optimistic: false
+    restore_mode: DISABLED
+    turn_on_action:
+      - lambda: |-
+          if (!id(eep_ok)[111]) { ESP_LOGW("stove", "0x6F not read yet, write refused"); id(publish_eep).execute(); return; }
+          const uint8_t v = (uint8_t) (id(eep)[0x6F] | (1 << 0));
+          id(write_queue).push_back((0xA0u << 16) | ((uint32_t) (0x6F) << 8) | (uint32_t) (v));
+          id(eep)[0x6F] = (uint8_t) (v);
+          id(publish_eep).execute();
+    turn_off_action:
+      - lambda: |-
+          if (!id(eep_ok)[111]) { ESP_LOGW("stove", "0x6F not read yet, write refused"); id(publish_eep).execute(); return; }
+          const uint8_t v = (uint8_t) (id(eep)[0x6F] & ~(1 << 0));
+          id(write_queue).push_back((0xA0u << 16) | ((uint32_t) (0x6F) << 8) | (uint32_t) (v));
+          id(eep)[0x6F] = (uint8_t) (v);
+          id(publish_eep).execute();
+  - platform: template
+    id: crono4_tue
+    name: "Chrono 4 Tue"
+    icon: "mdi:calendar"
+    entity_category: config
+    optimistic: false
+    restore_mode: DISABLED
+    turn_on_action:
+      - lambda: |-
+          if (!id(eep_ok)[111]) { ESP_LOGW("stove", "0x6F not read yet, write refused"); id(publish_eep).execute(); return; }
+          const uint8_t v = (uint8_t) (id(eep)[0x6F] | (1 << 1));
+          id(write_queue).push_back((0xA0u << 16) | ((uint32_t) (0x6F) << 8) | (uint32_t) (v));
+          id(eep)[0x6F] = (uint8_t) (v);
+          id(publish_eep).execute();
+    turn_off_action:
+      - lambda: |-
+          if (!id(eep_ok)[111]) { ESP_LOGW("stove", "0x6F not read yet, write refused"); id(publish_eep).execute(); return; }
+          const uint8_t v = (uint8_t) (id(eep)[0x6F] & ~(1 << 1));
+          id(write_queue).push_back((0xA0u << 16) | ((uint32_t) (0x6F) << 8) | (uint32_t) (v));
+          id(eep)[0x6F] = (uint8_t) (v);
+          id(publish_eep).execute();
+  - platform: template
+    id: crono4_wed
+    name: "Chrono 4 Wed"
+    icon: "mdi:calendar"
+    entity_category: config
+    optimistic: false
+    restore_mode: DISABLED
+    turn_on_action:
+      - lambda: |-
+          if (!id(eep_ok)[111]) { ESP_LOGW("stove", "0x6F not read yet, write refused"); id(publish_eep).execute(); return; }
+          const uint8_t v = (uint8_t) (id(eep)[0x6F] | (1 << 2));
+          id(write_queue).push_back((0xA0u << 16) | ((uint32_t) (0x6F) << 8) | (uint32_t) (v));
+          id(eep)[0x6F] = (uint8_t) (v);
+          id(publish_eep).execute();
+    turn_off_action:
+      - lambda: |-
+          if (!id(eep_ok)[111]) { ESP_LOGW("stove", "0x6F not read yet, write refused"); id(publish_eep).execute(); return; }
+          const uint8_t v = (uint8_t) (id(eep)[0x6F] & ~(1 << 2));
+          id(write_queue).push_back((0xA0u << 16) | ((uint32_t) (0x6F) << 8) | (uint32_t) (v));
+          id(eep)[0x6F] = (uint8_t) (v);
+          id(publish_eep).execute();
+  - platform: template
+    id: crono4_thu
+    name: "Chrono 4 Thu"
+    icon: "mdi:calendar"
+    entity_category: config
+    optimistic: false
+    restore_mode: DISABLED
+    turn_on_action:
+      - lambda: |-
+          if (!id(eep_ok)[111]) { ESP_LOGW("stove", "0x6F not read yet, write refused"); id(publish_eep).execute(); return; }
+          const uint8_t v = (uint8_t) (id(eep)[0x6F] | (1 << 3));
+          id(write_queue).push_back((0xA0u << 16) | ((uint32_t) (0x6F) << 8) | (uint32_t) (v));
+          id(eep)[0x6F] = (uint8_t) (v);
+          id(publish_eep).execute();
+    turn_off_action:
+      - lambda: |-
+          if (!id(eep_ok)[111]) { ESP_LOGW("stove", "0x6F not read yet, write refused"); id(publish_eep).execute(); return; }
+          const uint8_t v = (uint8_t) (id(eep)[0x6F] & ~(1 << 3));
+          id(write_queue).push_back((0xA0u << 16) | ((uint32_t) (0x6F) << 8) | (uint32_t) (v));
+          id(eep)[0x6F] = (uint8_t) (v);
+          id(publish_eep).execute();
+  - platform: template
+    id: crono4_fri
+    name: "Chrono 4 Fri"
+    icon: "mdi:calendar"
+    entity_category: config
+    optimistic: false
+    restore_mode: DISABLED
+    turn_on_action:
+      - lambda: |-
+          if (!id(eep_ok)[111]) { ESP_LOGW("stove", "0x6F not read yet, write refused"); id(publish_eep).execute(); return; }
+          const uint8_t v = (uint8_t) (id(eep)[0x6F] | (1 << 4));
+          id(write_queue).push_back((0xA0u << 16) | ((uint32_t) (0x6F) << 8) | (uint32_t) (v));
+          id(eep)[0x6F] = (uint8_t) (v);
+          id(publish_eep).execute();
+    turn_off_action:
+      - lambda: |-
+          if (!id(eep_ok)[111]) { ESP_LOGW("stove", "0x6F not read yet, write refused"); id(publish_eep).execute(); return; }
+          const uint8_t v = (uint8_t) (id(eep)[0x6F] & ~(1 << 4));
+          id(write_queue).push_back((0xA0u << 16) | ((uint32_t) (0x6F) << 8) | (uint32_t) (v));
+          id(eep)[0x6F] = (uint8_t) (v);
+          id(publish_eep).execute();
+  - platform: template
+    id: crono4_sat
+    name: "Chrono 4 Sat"
+    icon: "mdi:calendar"
+    entity_category: config
+    optimistic: false
+    restore_mode: DISABLED
+    turn_on_action:
+      - lambda: |-
+          if (!id(eep_ok)[111]) { ESP_LOGW("stove", "0x6F not read yet, write refused"); id(publish_eep).execute(); return; }
+          const uint8_t v = (uint8_t) (id(eep)[0x6F] | (1 << 5));
+          id(write_queue).push_back((0xA0u << 16) | ((uint32_t) (0x6F) << 8) | (uint32_t) (v));
+          id(eep)[0x6F] = (uint8_t) (v);
+          id(publish_eep).execute();
+    turn_off_action:
+      - lambda: |-
+          if (!id(eep_ok)[111]) { ESP_LOGW("stove", "0x6F not read yet, write refused"); id(publish_eep).execute(); return; }
+          const uint8_t v = (uint8_t) (id(eep)[0x6F] & ~(1 << 5));
+          id(write_queue).push_back((0xA0u << 16) | ((uint32_t) (0x6F) << 8) | (uint32_t) (v));
+          id(eep)[0x6F] = (uint8_t) (v);
+          id(publish_eep).execute();
+  - platform: template
+    id: crono4_sun
+    name: "Chrono 4 Sun"
+    icon: "mdi:calendar"
+    entity_category: config
+    optimistic: false
+    restore_mode: DISABLED
+    turn_on_action:
+      - lambda: |-
+          if (!id(eep_ok)[111]) { ESP_LOGW("stove", "0x6F not read yet, write refused"); id(publish_eep).execute(); return; }
+          const uint8_t v = (uint8_t) (id(eep)[0x6F] | (1 << 6));
+          id(write_queue).push_back((0xA0u << 16) | ((uint32_t) (0x6F) << 8) | (uint32_t) (v));
+          id(eep)[0x6F] = (uint8_t) (v);
+          id(publish_eep).execute();
+    turn_off_action:
+      - lambda: |-
+          if (!id(eep_ok)[111]) { ESP_LOGW("stove", "0x6F not read yet, write refused"); id(publish_eep).execute(); return; }
+          const uint8_t v = (uint8_t) (id(eep)[0x6F] & ~(1 << 6));
+          id(write_queue).push_back((0xA0u << 16) | ((uint32_t) (0x6F) << 8) | (uint32_t) (v));
+          id(eep)[0x6F] = (uint8_t) (v);
+          id(publish_eep).execute();
+  - platform: template
+    id: crono5_enable
+    name: "Chrono 5 enabled"
+    icon: "mdi:calendar-clock"
+    entity_category: config
+    optimistic: false
+    restore_mode: DISABLED
+    turn_on_action:
+      - lambda: |-
+          if (!id(eep_ok)[112]) { ESP_LOGW("stove", "0x70 not read yet, write refused"); id(publish_eep).execute(); return; }
+          const uint8_t v = 1;
+          id(write_queue).push_back((0xA0u << 16) | ((uint32_t) (0x70) << 8) | (uint32_t) (v));
+          id(eep)[0x70] = (uint8_t) (v);
+          id(publish_eep).execute();
+    turn_off_action:
+      - lambda: |-
+          if (!id(eep_ok)[112]) { ESP_LOGW("stove", "0x70 not read yet, write refused"); id(publish_eep).execute(); return; }
+          const uint8_t v = 0;
+          id(write_queue).push_back((0xA0u << 16) | ((uint32_t) (0x70) << 8) | (uint32_t) (v));
+          id(eep)[0x70] = (uint8_t) (v);
+          id(publish_eep).execute();
+  - platform: template
+    id: crono5_mon
+    name: "Chrono 5 Mon"
+    icon: "mdi:calendar"
+    entity_category: config
+    optimistic: false
+    restore_mode: DISABLED
+    turn_on_action:
+      - lambda: |-
+          if (!id(eep_ok)[119]) { ESP_LOGW("stove", "0x77 not read yet, write refused"); id(publish_eep).execute(); return; }
+          const uint8_t v = (uint8_t) (id(eep)[0x77] | (1 << 0));
+          id(write_queue).push_back((0xA0u << 16) | ((uint32_t) (0x77) << 8) | (uint32_t) (v));
+          id(eep)[0x77] = (uint8_t) (v);
+          id(publish_eep).execute();
+    turn_off_action:
+      - lambda: |-
+          if (!id(eep_ok)[119]) { ESP_LOGW("stove", "0x77 not read yet, write refused"); id(publish_eep).execute(); return; }
+          const uint8_t v = (uint8_t) (id(eep)[0x77] & ~(1 << 0));
+          id(write_queue).push_back((0xA0u << 16) | ((uint32_t) (0x77) << 8) | (uint32_t) (v));
+          id(eep)[0x77] = (uint8_t) (v);
+          id(publish_eep).execute();
+  - platform: template
+    id: crono5_tue
+    name: "Chrono 5 Tue"
+    icon: "mdi:calendar"
+    entity_category: config
+    optimistic: false
+    restore_mode: DISABLED
+    turn_on_action:
+      - lambda: |-
+          if (!id(eep_ok)[119]) { ESP_LOGW("stove", "0x77 not read yet, write refused"); id(publish_eep).execute(); return; }
+          const uint8_t v = (uint8_t) (id(eep)[0x77] | (1 << 1));
+          id(write_queue).push_back((0xA0u << 16) | ((uint32_t) (0x77) << 8) | (uint32_t) (v));
+          id(eep)[0x77] = (uint8_t) (v);
+          id(publish_eep).execute();
+    turn_off_action:
+      - lambda: |-
+          if (!id(eep_ok)[119]) { ESP_LOGW("stove", "0x77 not read yet, write refused"); id(publish_eep).execute(); return; }
+          const uint8_t v = (uint8_t) (id(eep)[0x77] & ~(1 << 1));
+          id(write_queue).push_back((0xA0u << 16) | ((uint32_t) (0x77) << 8) | (uint32_t) (v));
+          id(eep)[0x77] = (uint8_t) (v);
+          id(publish_eep).execute();
+  - platform: template
+    id: crono5_wed
+    name: "Chrono 5 Wed"
+    icon: "mdi:calendar"
+    entity_category: config
+    optimistic: false
+    restore_mode: DISABLED
+    turn_on_action:
+      - lambda: |-
+          if (!id(eep_ok)[119]) { ESP_LOGW("stove", "0x77 not read yet, write refused"); id(publish_eep).execute(); return; }
+          const uint8_t v = (uint8_t) (id(eep)[0x77] | (1 << 2));
+          id(write_queue).push_back((0xA0u << 16) | ((uint32_t) (0x77) << 8) | (uint32_t) (v));
+          id(eep)[0x77] = (uint8_t) (v);
+          id(publish_eep).execute();
+    turn_off_action:
+      - lambda: |-
+          if (!id(eep_ok)[119]) { ESP_LOGW("stove", "0x77 not read yet, write refused"); id(publish_eep).execute(); return; }
+          const uint8_t v = (uint8_t) (id(eep)[0x77] & ~(1 << 2));
+          id(write_queue).push_back((0xA0u << 16) | ((uint32_t) (0x77) << 8) | (uint32_t) (v));
+          id(eep)[0x77] = (uint8_t) (v);
+          id(publish_eep).execute();
+  - platform: template
+    id: crono5_thu
+    name: "Chrono 5 Thu"
+    icon: "mdi:calendar"
+    entity_category: config
+    optimistic: false
+    restore_mode: DISABLED
+    turn_on_action:
+      - lambda: |-
+          if (!id(eep_ok)[119]) { ESP_LOGW("stove", "0x77 not read yet, write refused"); id(publish_eep).execute(); return; }
+          const uint8_t v = (uint8_t) (id(eep)[0x77] | (1 << 3));
+          id(write_queue).push_back((0xA0u << 16) | ((uint32_t) (0x77) << 8) | (uint32_t) (v));
+          id(eep)[0x77] = (uint8_t) (v);
+          id(publish_eep).execute();
+    turn_off_action:
+      - lambda: |-
+          if (!id(eep_ok)[119]) { ESP_LOGW("stove", "0x77 not read yet, write refused"); id(publish_eep).execute(); return; }
+          const uint8_t v = (uint8_t) (id(eep)[0x77] & ~(1 << 3));
+          id(write_queue).push_back((0xA0u << 16) | ((uint32_t) (0x77) << 8) | (uint32_t) (v));
+          id(eep)[0x77] = (uint8_t) (v);
+          id(publish_eep).execute();
+  - platform: template
+    id: crono5_fri
+    name: "Chrono 5 Fri"
+    icon: "mdi:calendar"
+    entity_category: config
+    optimistic: false
+    restore_mode: DISABLED
+    turn_on_action:
+      - lambda: |-
+          if (!id(eep_ok)[119]) { ESP_LOGW("stove", "0x77 not read yet, write refused"); id(publish_eep).execute(); return; }
+          const uint8_t v = (uint8_t) (id(eep)[0x77] | (1 << 4));
+          id(write_queue).push_back((0xA0u << 16) | ((uint32_t) (0x77) << 8) | (uint32_t) (v));
+          id(eep)[0x77] = (uint8_t) (v);
+          id(publish_eep).execute();
+    turn_off_action:
+      - lambda: |-
+          if (!id(eep_ok)[119]) { ESP_LOGW("stove", "0x77 not read yet, write refused"); id(publish_eep).execute(); return; }
+          const uint8_t v = (uint8_t) (id(eep)[0x77] & ~(1 << 4));
+          id(write_queue).push_back((0xA0u << 16) | ((uint32_t) (0x77) << 8) | (uint32_t) (v));
+          id(eep)[0x77] = (uint8_t) (v);
+          id(publish_eep).execute();
+  - platform: template
+    id: crono5_sat
+    name: "Chrono 5 Sat"
+    icon: "mdi:calendar"
+    entity_category: config
+    optimistic: false
+    restore_mode: DISABLED
+    turn_on_action:
+      - lambda: |-
+          if (!id(eep_ok)[119]) { ESP_LOGW("stove", "0x77 not read yet, write refused"); id(publish_eep).execute(); return; }
+          const uint8_t v = (uint8_t) (id(eep)[0x77] | (1 << 5));
+          id(write_queue).push_back((0xA0u << 16) | ((uint32_t) (0x77) << 8) | (uint32_t) (v));
+          id(eep)[0x77] = (uint8_t) (v);
+          id(publish_eep).execute();
+    turn_off_action:
+      - lambda: |-
+          if (!id(eep_ok)[119]) { ESP_LOGW("stove", "0x77 not read yet, write refused"); id(publish_eep).execute(); return; }
+          const uint8_t v = (uint8_t) (id(eep)[0x77] & ~(1 << 5));
+          id(write_queue).push_back((0xA0u << 16) | ((uint32_t) (0x77) << 8) | (uint32_t) (v));
+          id(eep)[0x77] = (uint8_t) (v);
+          id(publish_eep).execute();
+  - platform: template
+    id: crono5_sun
+    name: "Chrono 5 Sun"
+    icon: "mdi:calendar"
+    entity_category: config
+    optimistic: false
+    restore_mode: DISABLED
+    turn_on_action:
+      - lambda: |-
+          if (!id(eep_ok)[119]) { ESP_LOGW("stove", "0x77 not read yet, write refused"); id(publish_eep).execute(); return; }
+          const uint8_t v = (uint8_t) (id(eep)[0x77] | (1 << 6));
+          id(write_queue).push_back((0xA0u << 16) | ((uint32_t) (0x77) << 8) | (uint32_t) (v));
+          id(eep)[0x77] = (uint8_t) (v);
+          id(publish_eep).execute();
+    turn_off_action:
+      - lambda: |-
+          if (!id(eep_ok)[119]) { ESP_LOGW("stove", "0x77 not read yet, write refused"); id(publish_eep).execute(); return; }
+          const uint8_t v = (uint8_t) (id(eep)[0x77] & ~(1 << 6));
+          id(write_queue).push_back((0xA0u << 16) | ((uint32_t) (0x77) << 8) | (uint32_t) (v));
+          id(eep)[0x77] = (uint8_t) (v);
+          id(publish_eep).execute();
+  - platform: template
+    id: crono6_enable
+    name: "Chrono 6 enabled"
+    icon: "mdi:calendar-clock"
+    entity_category: config
+    optimistic: false
+    restore_mode: DISABLED
+    turn_on_action:
+      - lambda: |-
+          if (!id(eep_ok)[150]) { ESP_LOGW("stove", "0x96 not read yet, write refused"); id(publish_eep).execute(); return; }
+          const uint8_t v = 1;
+          id(write_queue).push_back((0xA0u << 16) | ((uint32_t) (0x96) << 8) | (uint32_t) (v));
+          id(eep)[0x96] = (uint8_t) (v);
+          id(publish_eep).execute();
+    turn_off_action:
+      - lambda: |-
+          if (!id(eep_ok)[150]) { ESP_LOGW("stove", "0x96 not read yet, write refused"); id(publish_eep).execute(); return; }
+          const uint8_t v = 0;
+          id(write_queue).push_back((0xA0u << 16) | ((uint32_t) (0x96) << 8) | (uint32_t) (v));
+          id(eep)[0x96] = (uint8_t) (v);
+          id(publish_eep).execute();
+  - platform: template
+    id: crono6_mon
+    name: "Chrono 6 Mon"
+    icon: "mdi:calendar"
+    entity_category: config
+    optimistic: false
+    restore_mode: DISABLED
+    turn_on_action:
+      - lambda: |-
+          if (!id(eep_ok)[157]) { ESP_LOGW("stove", "0x9D not read yet, write refused"); id(publish_eep).execute(); return; }
+          const uint8_t v = (uint8_t) (id(eep)[0x9D] | (1 << 0));
+          id(write_queue).push_back((0xA0u << 16) | ((uint32_t) (0x9D) << 8) | (uint32_t) (v));
+          id(eep)[0x9D] = (uint8_t) (v);
+          id(publish_eep).execute();
+    turn_off_action:
+      - lambda: |-
+          if (!id(eep_ok)[157]) { ESP_LOGW("stove", "0x9D not read yet, write refused"); id(publish_eep).execute(); return; }
+          const uint8_t v = (uint8_t) (id(eep)[0x9D] & ~(1 << 0));
+          id(write_queue).push_back((0xA0u << 16) | ((uint32_t) (0x9D) << 8) | (uint32_t) (v));
+          id(eep)[0x9D] = (uint8_t) (v);
+          id(publish_eep).execute();
+  - platform: template
+    id: crono6_tue
+    name: "Chrono 6 Tue"
+    icon: "mdi:calendar"
+    entity_category: config
+    optimistic: false
+    restore_mode: DISABLED
+    turn_on_action:
+      - lambda: |-
+          if (!id(eep_ok)[157]) { ESP_LOGW("stove", "0x9D not read yet, write refused"); id(publish_eep).execute(); return; }
+          const uint8_t v = (uint8_t) (id(eep)[0x9D] | (1 << 1));
+          id(write_queue).push_back((0xA0u << 16) | ((uint32_t) (0x9D) << 8) | (uint32_t) (v));
+          id(eep)[0x9D] = (uint8_t) (v);
+          id(publish_eep).execute();
+    turn_off_action:
+      - lambda: |-
+          if (!id(eep_ok)[157]) { ESP_LOGW("stove", "0x9D not read yet, write refused"); id(publish_eep).execute(); return; }
+          const uint8_t v = (uint8_t) (id(eep)[0x9D] & ~(1 << 1));
+          id(write_queue).push_back((0xA0u << 16) | ((uint32_t) (0x9D) << 8) | (uint32_t) (v));
+          id(eep)[0x9D] = (uint8_t) (v);
+          id(publish_eep).execute();
+  - platform: template
+    id: crono6_wed
+    name: "Chrono 6 Wed"
+    icon: "mdi:calendar"
+    entity_category: config
+    optimistic: false
+    restore_mode: DISABLED
+    turn_on_action:
+      - lambda: |-
+          if (!id(eep_ok)[157]) { ESP_LOGW("stove", "0x9D not read yet, write refused"); id(publish_eep).execute(); return; }
+          const uint8_t v = (uint8_t) (id(eep)[0x9D] | (1 << 2));
+          id(write_queue).push_back((0xA0u << 16) | ((uint32_t) (0x9D) << 8) | (uint32_t) (v));
+          id(eep)[0x9D] = (uint8_t) (v);
+          id(publish_eep).execute();
+    turn_off_action:
+      - lambda: |-
+          if (!id(eep_ok)[157]) { ESP_LOGW("stove", "0x9D not read yet, write refused"); id(publish_eep).execute(); return; }
+          const uint8_t v = (uint8_t) (id(eep)[0x9D] & ~(1 << 2));
+          id(write_queue).push_back((0xA0u << 16) | ((uint32_t) (0x9D) << 8) | (uint32_t) (v));
+          id(eep)[0x9D] = (uint8_t) (v);
+          id(publish_eep).execute();
+  - platform: template
+    id: crono6_thu
+    name: "Chrono 6 Thu"
+    icon: "mdi:calendar"
+    entity_category: config
+    optimistic: false
+    restore_mode: DISABLED
+    turn_on_action:
+      - lambda: |-
+          if (!id(eep_ok)[157]) { ESP_LOGW("stove", "0x9D not read yet, write refused"); id(publish_eep).execute(); return; }
+          const uint8_t v = (uint8_t) (id(eep)[0x9D] | (1 << 3));
+          id(write_queue).push_back((0xA0u << 16) | ((uint32_t) (0x9D) << 8) | (uint32_t) (v));
+          id(eep)[0x9D] = (uint8_t) (v);
+          id(publish_eep).execute();
+    turn_off_action:
+      - lambda: |-
+          if (!id(eep_ok)[157]) { ESP_LOGW("stove", "0x9D not read yet, write refused"); id(publish_eep).execute(); return; }
+          const uint8_t v = (uint8_t) (id(eep)[0x9D] & ~(1 << 3));
+          id(write_queue).push_back((0xA0u << 16) | ((uint32_t) (0x9D) << 8) | (uint32_t) (v));
+          id(eep)[0x9D] = (uint8_t) (v);
+          id(publish_eep).execute();
+  - platform: template
+    id: crono6_fri
+    name: "Chrono 6 Fri"
+    icon: "mdi:calendar"
+    entity_category: config
+    optimistic: false
+    restore_mode: DISABLED
+    turn_on_action:
+      - lambda: |-
+          if (!id(eep_ok)[157]) { ESP_LOGW("stove", "0x9D not read yet, write refused"); id(publish_eep).execute(); return; }
+          const uint8_t v = (uint8_t) (id(eep)[0x9D] | (1 << 4));
+          id(write_queue).push_back((0xA0u << 16) | ((uint32_t) (0x9D) << 8) | (uint32_t) (v));
+          id(eep)[0x9D] = (uint8_t) (v);
+          id(publish_eep).execute();
+    turn_off_action:
+      - lambda: |-
+          if (!id(eep_ok)[157]) { ESP_LOGW("stove", "0x9D not read yet, write refused"); id(publish_eep).execute(); return; }
+          const uint8_t v = (uint8_t) (id(eep)[0x9D] & ~(1 << 4));
+          id(write_queue).push_back((0xA0u << 16) | ((uint32_t) (0x9D) << 8) | (uint32_t) (v));
+          id(eep)[0x9D] = (uint8_t) (v);
+          id(publish_eep).execute();
+  - platform: template
+    id: crono6_sat
+    name: "Chrono 6 Sat"
+    icon: "mdi:calendar"
+    entity_category: config
+    optimistic: false
+    restore_mode: DISABLED
+    turn_on_action:
+      - lambda: |-
+          if (!id(eep_ok)[157]) { ESP_LOGW("stove", "0x9D not read yet, write refused"); id(publish_eep).execute(); return; }
+          const uint8_t v = (uint8_t) (id(eep)[0x9D] | (1 << 5));
+          id(write_queue).push_back((0xA0u << 16) | ((uint32_t) (0x9D) << 8) | (uint32_t) (v));
+          id(eep)[0x9D] = (uint8_t) (v);
+          id(publish_eep).execute();
+    turn_off_action:
+      - lambda: |-
+          if (!id(eep_ok)[157]) { ESP_LOGW("stove", "0x9D not read yet, write refused"); id(publish_eep).execute(); return; }
+          const uint8_t v = (uint8_t) (id(eep)[0x9D] & ~(1 << 5));
+          id(write_queue).push_back((0xA0u << 16) | ((uint32_t) (0x9D) << 8) | (uint32_t) (v));
+          id(eep)[0x9D] = (uint8_t) (v);
+          id(publish_eep).execute();
+  - platform: template
+    id: crono6_sun
+    name: "Chrono 6 Sun"
+    icon: "mdi:calendar"
+    entity_category: config
+    optimistic: false
+    restore_mode: DISABLED
+    turn_on_action:
+      - lambda: |-
+          if (!id(eep_ok)[157]) { ESP_LOGW("stove", "0x9D not read yet, write refused"); id(publish_eep).execute(); return; }
+          const uint8_t v = (uint8_t) (id(eep)[0x9D] | (1 << 6));
+          id(write_queue).push_back((0xA0u << 16) | ((uint32_t) (0x9D) << 8) | (uint32_t) (v));
+          id(eep)[0x9D] = (uint8_t) (v);
+          id(publish_eep).execute();
+    turn_off_action:
+      - lambda: |-
+          if (!id(eep_ok)[157]) { ESP_LOGW("stove", "0x9D not read yet, write refused"); id(publish_eep).execute(); return; }
+          const uint8_t v = (uint8_t) (id(eep)[0x9D] & ~(1 << 6));
+          id(write_queue).push_back((0xA0u << 16) | ((uint32_t) (0x9D) << 8) | (uint32_t) (v));
+          id(eep)[0x9D] = (uint8_t) (v);
+          id(publish_eep).execute();
+button:
+  - platform: template
+    id: sync_clock_button
+    name: "Sync stove clock"
+    icon: "mdi:clock-edit-outline"
+    entity_category: config
+    on_press:
+      - script.execute: sync_clock
+  - platform: template
+    id: refresh_button
+    name: "Refresh settings"
+    icon: "mdi:refresh"
+    entity_category: diagnostic
+    on_press:
+      - lambda: 'id(force_sweep) = true;'

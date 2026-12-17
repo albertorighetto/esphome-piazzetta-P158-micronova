@@ -1,0 +1,16 @@
+# Secrets: never commit
+secrets.yaml
+
+# ESPHome build output
+.esphome/
+**/.esphome/
+
+# Python
+__pycache__/
+*.pyc
+
+# KiCad backups and caches
+*-backups/
+*.kicad_sch-bak
+_autosave-*
+fp-info-cache

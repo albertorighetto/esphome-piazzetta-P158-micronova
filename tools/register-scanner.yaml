@@ -1,0 +1,247 @@
+# READ-ONLY register scanner for MicroNova stove boards.
+# Flash it instead of pellet-stove.yaml to map the registers of an unknown board:
+# change one setting on the stove display at a time and compare the dumps in Home Assistant.
+# Every pass reads RAM (code 0x00) and EEPROM bank 0 (code 0x20), addresses
+# 0x00-0xFF (EEPROM bank 1 is unused on this board), and publishes the dump to
+# Home Assistant as 8 text sensors (64 bytes each, hex; "--" = no reply).
+# Switch "Scan EEPROM only" skips RAM for faster passes while testing menu settings.
+# No write frame is ever sent.
+
+substitutions:
+  # Keep the same name as the main firmware so OTA updates reach the same device
+  name: pellet-stove
+  friendly_name: Pellet stove
+  rx_pin: GPIO23
+  tx_pin: GPIO19
+  en_rx_pin: GPIO18
+
+esphome:
+  name: ${name}
+  friendly_name: ${friendly_name}
+  min_version: 2026.4.0
+  name_add_mac_suffix: false
+
+esp32:
+  variant: esp32
+  framework:
+    type: esp-idf
+
+logger:
+
+api:
+  encryption:
+    key: !secret api_encryption_key
+
+ota:
+  - platform: esphome
+
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+  ap:
+    ssid: "${friendly_name} Fallback"
+    password: !secret fallback_ap_password
+
+captive_portal:
+
+# Same wiring as the main firmware (EN_RX is HIGH while transmitting)
+uart:
+  id: stove_uart
+  tx_pin: ${tx_pin}
+  rx_pin:
+    number: ${rx_pin}
+    mode:
+      input: true
+      pullup: true
+  baud_rate: 1200
+  data_bits: 8
+  stop_bits: 2
+  parity: NONE
+
+output:
+  - platform: gpio
+    id: en_rx
+    pin: ${en_rx_pin}
+
+text_sensor:
+  - platform: template
+    id: dump_ram_00
+    name: "Scan RAM 00-3F"
+    entity_category: diagnostic
+    update_interval: never
+  - platform: template
+    id: dump_ram_40
+    name: "Scan RAM 40-7F"
+    entity_category: diagnostic
+    update_interval: never
+  - platform: template
+    id: dump_ram_80
+    name: "Scan RAM 80-BF"
+    entity_category: diagnostic
+    update_interval: never
+  - platform: template
+    id: dump_ram_c0
+    name: "Scan RAM C0-FF"
+    entity_category: diagnostic
+    update_interval: never
+  - platform: template
+    id: dump_eep_00
+    name: "Scan EEPROM 00-3F"
+    entity_category: diagnostic
+    update_interval: never
+  - platform: template
+    id: dump_eep_40
+    name: "Scan EEPROM 40-7F"
+    entity_category: diagnostic
+    update_interval: never
+  - platform: template
+    id: dump_eep_80
+    name: "Scan EEPROM 80-BF"
+    entity_category: diagnostic
+    update_interval: never
+  - platform: template
+    id: dump_eep_c0
+    name: "Scan EEPROM C0-FF"
+    entity_category: diagnostic
+    update_interval: never
+
+sensor:
+  - platform: template
+    id: scan_timeouts
+    name: "Scan timeouts"
+    entity_category: diagnostic
+    accuracy_decimals: 0
+    update_interval: never
+  - platform: template
+    id: scan_bad_checksums
+    name: "Scan bad checksums"
+    entity_category: diagnostic
+    accuracy_decimals: 0
+    update_interval: never
+  - platform: template
+    id: scan_pass_time
+    name: "Scan pass time"
+    entity_category: diagnostic
+    unit_of_measurement: "s"
+    accuracy_decimals: 1
+    update_interval: never
+
+switch:
+  - platform: template
+    id: scan_eeprom_only
+    name: "Scan EEPROM only"
+    entity_category: config
+    optimistic: true
+    restore_mode: ALWAYS_OFF
+
+interval:
+  # Non-blocking state machine: the reply is polled on later ticks; the next
+  # request follows after a short inter-frame gap, timeouts are retried once.
+  - interval: 10ms
+    then:
+      - lambda: |-
+          static const int N = 512;                 // RAM 0-255, EEPROM 256-511
+          static const uint32_t REPLY_TIMEOUT_MS = 120;
+          static const uint32_t PASS_PAUSE_MS = 2000;
+          static const uint32_t FRAME_GAP_MS = 25;   // the board ignores requests sent right after its reply
+          static uint32_t next_send_ms = 0;
+          static bool retried = false;
+          static uint8_t data[N];
+          static bool valid[N];
+          static int idx = -1;                      // -1 = idle, waiting for next pass
+          static bool waiting = false;
+          static bool ram_scanned = false;
+          static uint32_t sent_ms = 0;
+          static uint32_t pass_start_ms = 0;
+          static uint32_t next_pass_ms = 0;
+          static int timeouts = 0;
+          static int bad_cks = 0;
+
+          const uint32_t now = millis();
+
+          // 1) Handle a pending reply
+          if (waiting) {
+            const uint8_t code = idx < 256 ? 0x00 : 0x20;
+            const uint8_t addr = idx & 0xFF;
+            if (id(stove_uart).available() >= 2) {
+              uint8_t cks, val;
+              id(stove_uart).read_byte(&cks);
+              id(stove_uart).read_byte(&val);
+              data[idx] = val;
+              valid[idx] = true;
+              if ((uint8_t) (code + addr + val) != cks) {
+                bad_cks++;
+                ESP_LOGW("scan", "Bad checksum at %02X:%02X (cks %02X, val %02X)", code, addr, cks, val);
+              }
+            } else if (now - sent_ms > REPLY_TIMEOUT_MS) {
+              if (!retried) {
+                retried = true;            // retry the same address once
+                waiting = false;
+                next_send_ms = now + FRAME_GAP_MS;
+                return;
+              }
+              valid[idx] = false;
+              timeouts++;
+            } else {
+              return;  // still waiting
+            }
+            waiting = false;
+            retried = false;
+            idx++;
+            next_send_ms = now + FRAME_GAP_MS;
+          }
+
+          // 2) Start a new pass when idle
+          if (idx < 0) {
+            if ((int32_t) (now - next_pass_ms) < 0) return;
+            ram_scanned = !id(scan_eeprom_only).state;
+            idx = ram_scanned ? 0 : 256;
+            timeouts = 0;
+            bad_cks = 0;
+            pass_start_ms = now;
+          }
+
+          // 3) Send the next request (after the inter-frame gap)
+          if (idx < N) {
+            if ((int32_t) (now - next_send_ms) < 0) return;
+            const uint8_t req[2] = {(uint8_t) (idx < 256 ? 0x00 : 0x20), (uint8_t) (idx & 0xFF)};
+            uint8_t b;
+            while (id(stove_uart).available()) id(stove_uart).read_byte(&b);  // drop stale bytes
+            id(en_rx).turn_on();   // transmit mode
+            id(stove_uart).write_array(req, 2);
+            id(stove_uart).flush();
+            id(en_rx).turn_off();  // receive mode
+            sent_ms = millis();
+            waiting = true;
+            return;
+          }
+
+          // 4) Pass complete: publish
+          char hex[4];
+          auto block = [&](int start) {
+            std::string s;
+            s.reserve(128);
+            for (int i = start; i < start + 64; i++) {
+              if (valid[i]) { snprintf(hex, sizeof(hex), "%02X", data[i]); s += hex; }
+              else s += "--";
+            }
+            return s;
+          };
+          if (ram_scanned) {
+            id(dump_ram_00).publish_state(block(0));
+            id(dump_ram_40).publish_state(block(64));
+            id(dump_ram_80).publish_state(block(128));
+            id(dump_ram_c0).publish_state(block(192));
+          }
+          id(dump_eep_00).publish_state(block(256));
+          id(dump_eep_40).publish_state(block(320));
+          id(dump_eep_80).publish_state(block(384));
+          id(dump_eep_c0).publish_state(block(448));
+          id(scan_timeouts).publish_state(timeouts);
+          id(scan_bad_checksums).publish_state(bad_cks);
+          id(scan_pass_time).publish_state((now - pass_start_ms) / 1000.0f);
+          ESP_LOGI("scan", "Pass done in %.1f s (%s): %d timeouts, %d bad checksums",
+                   (now - pass_start_ms) / 1000.0f, ram_scanned ? "RAM+EEPROM" : "EEPROM only",
+                   timeouts, bad_cks);
+          idx = -1;
+          next_pass_ms = now + PASS_PAUSE_MS;
